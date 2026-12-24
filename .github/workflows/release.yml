@@ -51,6 +51,7 @@ jobs:
           path: |
             dist/process-model-generator-skill-*.zip
             dist/process-model-generator-plugin-*.zip
+            dist/business-process-interview-skill-*.zip
             dist/SHA256SUMS
           if-no-files-found: error
 
@@ -79,4 +80,5 @@ jobs:
           files: |
             dist/process-model-generator-skill-*.zip
             dist/process-model-generator-plugin-*.zip
+            dist/business-process-interview-skill-*.zip
             dist/SHA256SUMS

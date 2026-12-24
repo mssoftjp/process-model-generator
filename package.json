@@ -1,6 +1,6 @@
 {
   "name": "process-model-generator",
-  "version": "0.2.23",
+  "version": "0.3.0",
   "private": true,
   "license": "MIT",
   "author": "Musashino Software",
@@ -8,6 +8,7 @@
   "files": [
     ".codex-plugin/plugin.json",
     "skills/process-model-generator/",
+    "skills/business-process-interview/",
     "scripts/build.mjs",
     "scripts/check-public-tree.mjs",
     "src/"

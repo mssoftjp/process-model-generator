@@ -1,6 +1,6 @@
 # Process Model Generator
 
-A ChatGPT / Codex Plugin and Skill that deterministically generates semantically grounded, BPMN-styled swimlane diagrams (SVG) from business descriptions, interview notes, or BPMN XML.
+A ChatGPT / Codex plugin with two skills: guide business interviews, then generate semantically grounded, BPMN-styled swimlane diagrams (SVG) from supported descriptions, notes, or BPMN XML. Each skill is also available separately.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](package.json)
@@ -21,10 +21,11 @@ The same [dispatch-of-goods workflow](skills/process-model-generator/examples/di
 > LLM-generated diagrams (such as raw Mermaid or direct image generation) frequently suffer from tangled lines, illegible crossings, and broken business logic (such as missing responsibility boundaries or distorted decision conditions).
 > Process Model Generator separates those concerns: **the LLM extracts the logical structure** (who does what, under what conditions, and with what artifacts), while **a deterministic compiler calculates layout geometry and routing**. The result is reproducible, and remaining semantic or readability risks are reported for review.
 
-The canonical plugin manifest is [.codex-plugin/plugin.json](.codex-plugin/plugin.json), and [skills/process-model-generator/](skills/process-model-generator/) contains the complete skill. [src/](src/) and the root [scripts/](scripts/) directory contain development and release tooling.
+The canonical plugin manifest is [.codex-plugin/plugin.json](.codex-plugin/plugin.json). [Process Model Generator](skills/process-model-generator/SKILL.md) owns modeling and rendering; [Business Process Interview](skills/business-process-interview/SKILL.md) supports interview preparation and follow-up without requiring a diagram. [src/](src/) and the root [scripts/](scripts/) directory contain development and release tooling.
 
 ## Key Features
 
+- **Interview Support**: Helps novice interviewers prepare questions, interpret incomplete or conflicting answers, and identify follow-up evidence for documentation, handover, system replacement, or improvement. Responds in the user's language; a complaint or known industry is not required.
 - **Natural Language to Diagrams**: Organizes participants (pools & lanes), handoffs, decision branches, and artifacts from plain-text business descriptions into swimlane SVGs with compiler diagnostics.
 - **Deterministic, Reproducible Layout**: No random seeds or LLM coordinate guessing. The compiler computes node placement, collision avoidance, and line routing deterministically.
 - **BPMN 2.0 XML Ingestion**: Mechanically converts existing BPMN 2.0 XML into editable models with source attribution.
@@ -59,16 +60,32 @@ Render a `.flow` file with the compiler bundled in the repository:
 node skills/process-model-generator/scripts/process-model-generator.mjs inputs/flow/process.flow -o outputs/preview/process.svg --strict
 ```
 
+### Preparing or following up on an interview
+
+```text
+Use $business-process-interview to help me interview the operations team.
+We are replacing a system, and there are no particular complaints.
+I have 20 minutes and these notes: [paste what is already known].
+Help me prepare questions and identify what to confirm later.
+```
+
+The skill can prepare a question plan, suggest the next question during a meeting, or review notes for gaps afterward. It defaults to coaching the interviewer. If the mode is unclear, it asks how to proceed. It distinguishes reported practice, assumptions, conflicts, and proposed changes, and leaves unanswered questions visible.
+
+For improvement work, it develops conditional cause hypotheses and improvement candidates with evidence and next checks. For replacement work, it identifies outcomes to preserve and acceptance-check candidates. It does not assume that current manual steps must become new software features. The resulting brief can be handed to the modeling skill when a diagram is requested; neither skill requires the other for standalone use.
+
+See the [interview design cases](docs/validation/interview-skill-scenarios.md) and [release validation](docs/validation/interview-skill-release.md) for synthetic test evidence and its limits. This is interview assistance, not proof that an organization's process or a proposed cause is correct.
+
 ---
 
 ## Installation
 
-Each release provides two distribution ZIP packages. Both bundle the pre-built compiler in the skill's `scripts/` directory, so end users do not need to run `npm install` (Node.js >= 18 is required). Package integrity can be verified with `SHA256SUMS`.
+Each release provides three distribution ZIP packages. The plugin and modeling skill bundle the pre-built compiler, which requires Node.js >= 18 but no `npm install`. The interview skill is instruction-only and needs no Node.js, Python, compiler, or external service. Package integrity can be verified with `SHA256SUMS`.
 
 | Package | Target Environment | Description |
 |---|---|---|
-| `process-model-generator-plugin-X.Y.Z.zip` | Codex Plugin | Includes `.codex-plugin/plugin.json`, `skills/process-model-generator/`, and the bundled compiler |
+| `process-model-generator-plugin-X.Y.Z.zip` | Codex Plugin | Includes the manifest, both skills, and the modeling compiler |
 | `process-model-generator-skill-X.Y.Z.zip` | ChatGPT Skill | Standalone skill package with `SKILL.md` at the zip root for **Skills → Create → Upload skill** |
+| `business-process-interview-skill-X.Y.Z.zip` | Standalone Skill | Interview guidance and its reference with `SKILL.md` at the zip root; no runtime dependency |
 
 ### Codex Plugin
 
@@ -78,11 +95,11 @@ Add this GitHub repository as a Codex marketplace source:
 codex plugin marketplace add mssoftjp/process-model-generator
 ```
 
-Then run `/plugins` in Codex CLI, select **Process Model Generator**, and install it. Start a new Codex session before using the bundled skill.
+Then run `/plugins` in Codex CLI, select **Process Model Generator**, and install it. Start a new Codex session before using the bundled skills.
 
 ### Standalone Skill
 
-To use the skill standalone without the plugin wrapper, extract `process-model-generator-skill-X.Y.Z.zip`.
+To use a skill standalone without the plugin wrapper, extract its skill ZIP into a directory named `process-model-generator` or `business-process-interview` in your host's skills location. Each archive includes its own instructions, references, license, and release version. The plugin and standalone interview packages contain identical skill files.
 
 Skill metadata is in [agents/openai.yaml](skills/process-model-generator/agents/openai.yaml), and detailed decision procedures are defined in [SKILL.md](skills/process-model-generator/SKILL.md).
 
@@ -91,7 +108,7 @@ Skill metadata is in [agents/openai.yaml](skills/process-model-generator/agents/
 For individual use on ChatGPT Web:
 1. Navigate to [Skills](https://chatgpt.com/skills).
 2. Click **Create → Upload skill**.
-3. Upload `process-model-generator-skill-X.Y.Z.zip`.
+3. Upload the desired standalone skill ZIP, rather than the plugin ZIP.
 
 ---
 
@@ -222,6 +239,10 @@ Public distribution structure:
 ├── .codex-plugin/
 │   └── plugin.json
 ├── skills/
+│   ├── business-process-interview/
+│   │   ├── SKILL.md
+│   │   ├── agents/
+│   │   └── references/
 │   └── process-model-generator/
 │       ├── SKILL.md
 │       ├── agents/

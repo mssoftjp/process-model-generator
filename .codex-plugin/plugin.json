@@ -1,7 +1,7 @@
 {
   "name": "process-model-generator",
-  "version": "0.2.23",
-  "description": "Translate business descriptions, .flow files, and BPMN XML into validated process models.",
+  "version": "0.3.0",
+  "description": "Guide business interviews and translate supported business evidence, .flow files, and BPMN XML into validated process models.",
   "author": {
     "name": "Musashino Software"
   },
@@ -10,20 +10,22 @@
     "bpmn",
     "business-process",
     "workflow",
-    "diagramming"
+    "diagramming",
+    "interviews"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Process Model Generator",
-    "shortDescription": "Model defensible workflows from business descriptions",
-    "longDescription": "Translate business evidence, .flow files, and BPMN XML into semantically grounded workflows and validated SVG diagrams.",
+    "shortDescription": "Interview for business evidence and model workflows",
+    "longDescription": "Prepare and guide business interviews for documentation, handover, system replacement, or improvement. Translate supported evidence, .flow files, and BPMN XML into semantically grounded workflows and validated SVG diagrams with a separate modeling skill.",
     "developerName": "Musashino Software",
     "category": "Productivity",
     "capabilities": [
       "Write"
     ],
     "defaultPrompt": [
-      "Use Process Model Generator to turn this business description into a semantically supported, validated process model."
+      "Use Process Model Generator to turn this business description into a semantically supported, validated process model.",
+      "Use Business Process Interview to prepare questions for a business interview using my purpose and existing notes."
     ]
   }
 }

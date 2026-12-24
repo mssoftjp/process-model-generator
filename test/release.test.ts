@@ -1,5 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,12 +18,14 @@ const ROOT = new URL('..', import.meta.url);
 const VERSION = readFileSync(new URL('VERSION', ROOT), 'utf8').trim();
 const SKILL_ARCHIVE = `process-model-generator-skill-${VERSION}.zip`;
 const PLUGIN_ARCHIVE = `process-model-generator-plugin-${VERSION}.zip`;
+const INTERVIEW_ARCHIVE = `business-process-interview-skill-${VERSION}.zip`;
 
 describe('release packaging', () => {
   it('runs complete BPMN output from both extracted archives without repository dependencies', () => {
     const directory = mkdtempSync(join(tmpdir(), 'process-model-generator-unpacked-'));
     try {
       for (const [name, bytes] of releaseArchives()) {
+        if (name === INTERVIEW_ARCHIVE) continue;
         const root = join(directory, name);
         for (const [path, data] of readZipEntries(bytes)) {
           const target = join(root, path);
@@ -59,7 +62,7 @@ describe('release packaging', () => {
     const readme = readFileSync(new URL('README.md', ROOT), 'utf8');
     const first = releaseArchives();
     const second = releaseArchives();
-    expect([...first.keys()]).toEqual([SKILL_ARCHIVE, PLUGIN_ARCHIVE]);
+    expect([...first.keys()]).toEqual([SKILL_ARCHIVE, PLUGIN_ARCHIVE, INTERVIEW_ARCHIVE]);
     for (const [name, contents] of first) expect(contents.equals(second.get(name)!)).toBe(true);
 
     const skill = readZipEntries(first.get(SKILL_ARCHIVE)!);
@@ -101,14 +104,37 @@ describe('release packaging', () => {
     expect(manifest.interface.developerName).toBe('Musashino Software');
   });
 
+  it('ships the same self-contained interview skill standalone and inside the plugin', () => {
+    const archives = releaseArchives();
+    const standalone = readZipEntries(archives.get(INTERVIEW_ARCHIVE)!);
+    const plugin = readZipEntries(archives.get(PLUGIN_ARCHIVE)!);
+    expect([...standalone.keys()].sort()).toEqual([
+      'LICENSE', 'SKILL.md', 'VERSION', 'agents/openai.yaml', 'references/purpose-and-questions.md',
+    ].sort());
+    for (const [path, bytes] of standalone) {
+      if (path === 'LICENSE' || path === 'VERSION') continue;
+      expect(plugin.get(`skills/business-process-interview/${path}`)?.equals(bytes)).toBe(true);
+      expect(bytes.equals(readFileSync(new URL(`skills/business-process-interview/${path}`, ROOT)))).toBe(true);
+      if (!path.endsWith('.md')) continue;
+      for (const match of bytes.toString('utf8').matchAll(/\]\(([^)]+)\)/g)) {
+        const target = join(dirname(path), match[1]).replaceAll('\\', '/');
+        expect(standalone.has(target), `missing packaged reference: ${target}`).toBe(true);
+      }
+    }
+  });
+
   it('writes versioned archives and matching SHA-256 checksums', () => {
     const directory = mkdtempSync(join(tmpdir(), 'process-model-generator-release-'));
     try {
       const result = createReleaseArtifacts(directory);
-      expect(result.files).toEqual([SKILL_ARCHIVE, PLUGIN_ARCHIVE, 'SHA256SUMS']);
+      expect(result.files).toEqual([SKILL_ARCHIVE, PLUGIN_ARCHIVE, INTERVIEW_ARCHIVE, 'SHA256SUMS']);
       const checksums = readFileSync(join(directory, 'SHA256SUMS'), 'utf8');
       expect(checksums).toContain(SKILL_ARCHIVE);
       expect(checksums).toContain(PLUGIN_ARCHIVE);
+      for (const archive of [SKILL_ARCHIVE, PLUGIN_ARCHIVE, INTERVIEW_ARCHIVE]) {
+        const hash = createHash('sha256').update(readFileSync(join(directory, archive))).digest('hex');
+        expect(checksums.split('\n')).toContain(`${hash}  ${archive}`);
+      }
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

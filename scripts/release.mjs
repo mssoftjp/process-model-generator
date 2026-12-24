@@ -28,6 +28,9 @@ const SKILL_FILES = [
   'scripts/process-model-generator.mjs',
 ];
 
+const INTERVIEW_ROOT = 'skills/business-process-interview';
+const INTERVIEW_FILES = ['SKILL.md', 'agents/openai.yaml', 'references/purpose-and-questions.md'];
+
 function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'));
 }
@@ -277,7 +280,13 @@ export function releaseArchives() {
     sourceEntry('.codex-plugin/plugin.json', '.codex-plugin/plugin.json'),
     sourceEntry('LICENSE', 'LICENSE'),
     ...SKILL_FILES.map((path) => sourceEntry(`${SKILL_ROOT}/${path}`, `${SKILL_ROOT}/${path}`)),
+    ...INTERVIEW_FILES.map((path) => sourceEntry(`${INTERVIEW_ROOT}/${path}`, `${INTERVIEW_ROOT}/${path}`)),
   ];
+  const interviewZip = createZip([
+    sourceEntry('VERSION', 'VERSION'),
+    sourceEntry('LICENSE', 'LICENSE'),
+    ...INTERVIEW_FILES.map((path) => sourceEntry(`${INTERVIEW_ROOT}/${path}`, path)),
+  ]);
   const skillZip = createZip(skillEntries);
   const pluginZip = createZip(pluginEntries);
   const skillName = `process-model-generator-skill-${version}.zip`;
@@ -288,12 +297,14 @@ export function releaseArchives() {
   if (!skillContents.has('SKILL.md')) throw new Error('standalone skill archive is missing SKILL.md at its root');
   if (!pluginContents.has('.codex-plugin/plugin.json')) throw new Error('plugin archive is missing plugin.json');
   if (!pluginContents.has('skills/process-model-generator/SKILL.md')) throw new Error('plugin archive is missing its bundled skill');
+  if (!pluginContents.has(`${INTERVIEW_ROOT}/SKILL.md`)) throw new Error('plugin archive is missing its interview skill');
   const packagedPlugin = JSON.parse(pluginContents.get('.codex-plugin/plugin.json').toString('utf8'));
   if (packagedPlugin.version !== version) throw new Error('packaged plugin version does not match VERSION');
 
   return new Map([
     [skillName, skillZip],
     [pluginName, pluginZip],
+    [`business-process-interview-skill-${version}.zip`, interviewZip],
   ]);
 }
 

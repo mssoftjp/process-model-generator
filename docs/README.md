@@ -17,6 +17,8 @@ These files explain why the implementation has its current shape. They are not u
 
 - [Layout evolution](history/layout-evolution.md): a condensed record of the `L1`–`L32` design loops and rejected approaches.
 - [Reproduction corpus](validation/reproduction-corpus.md): provenance and evaluation rules for BPMN source reproductions.
+- [Interview design cases](validation/interview-skill-scenarios.md): synthetic novice-answer scenarios, evaluation criteria, and an isolated preliminary trial.
+- [Interview release validation](validation/interview-skill-release.md): behavioral trials and distribution checks for the interview skill.
 
 Historical results remain evidence about past decisions, not claims about the current release. Current behavior is established by source, tests, and generated artifacts.
 
@@ -31,4 +33,4 @@ Historical results remain evidence about past decisions, not claims about the cu
 
 ## Skill documentation
 
-Agent-facing instructions live under [`skills/process-model-generator/`](../skills/process-model-generator/). The Skill's `references/` directory is packaged with the Skill and is separate from these developer documents.
+Agent-facing instructions live under [`skills/process-model-generator/`](../skills/process-model-generator/) and [`skills/business-process-interview/`](../skills/business-process-interview/). Each skill's `references/` directory is packaged with that skill and is separate from these developer documents.

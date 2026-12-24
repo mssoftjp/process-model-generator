@@ -1,0 +1,4 @@
+interface:
+  display_name: "Business Process Interview"
+  short_description: "Prepare and guide evidence-based business interviews"
+  default_prompt: "Use $business-process-interview to help me prepare or follow up on a business interview, starting with my purpose and the information I already have."

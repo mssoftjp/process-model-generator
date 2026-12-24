@@ -39,7 +39,7 @@ const documentationFiles = publicTree.filter((file) => (
   file === 'README.md'
   || file === 'package.json'
   || file.startsWith('docs/')
-  || /^skills\/process-model-generator\/.*\.(?:md|ya?ml|flow)$/.test(file)
+  || /^skills\/[^/]+\/.*\.(?:md|ya?ml|flow)$/.test(file)
 ) && /\.(?:json|md|svg|ya?ml|flow)$/.test(file));
 const nonEnglishDocumentation = documentationFiles.filter((file) => (
   /[ぁ-んァ-ヶ一-龯]/u.test(readFileSync(file, 'utf8'))
