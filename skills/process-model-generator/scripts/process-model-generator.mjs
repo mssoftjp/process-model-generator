@@ -154,14 +154,7 @@ function interpretNode(kindRaw, params) {
       tokens.push(t);
     }
   }
-  if (kindRaw === "or") {
-    kind = "xor";
-    return { kind, subtype: "or", unknown, notes };
-  }
-  if (kindRaw === "complex") {
-    kind = "xor";
-    return { kind, subtype: "complex", unknown, notes };
-  }
+  if (kindRaw === "or" || kindRaw === "complex") return finishGw("xor", kindRaw, tokens, unknown, notes);
   if (kindRaw === "catch") {
     kind = "mid";
     eventThrow = false;
@@ -177,14 +170,18 @@ function interpretNode(kindRaw, params) {
     return true;
   };
   if (isEventKind(kind) || kindRaw === "catch" || kindRaw === "throw") {
-    if (take("throw")) eventThrow = true;
-    if (take("catch")) eventThrow = false;
-    if (take("nonint") || take("noninterrupting")) interrupting = false;
-    if (take("int") || take("interrupting")) interrupting = true;
+    if (kind === "mid" && eventThrow === void 0) {
+      if (take("throw")) eventThrow = true;
+      else if (take("catch")) eventThrow = false;
+    }
+    if (kind === "boundary" || kind === "start") {
+      if (take("nonint") || take("noninterrupting")) interrupting = false;
+      else if (take("int") || take("interrupting")) interrupting = true;
+    }
     let trigger;
     if (take("parallelmultiple") || take("parallel")) trigger = "parallelMultiple";
     for (const tr of EVENT_TRIGGERS) {
-      if (tr === "none" || tr === "parallelMultiple") continue;
+      if (tr === "parallelMultiple") continue;
       if (take(tr)) {
         if (trigger && trigger !== tr) unknown.push(tr);
         else trigger = tr;
@@ -202,8 +199,6 @@ function interpretNode(kindRaw, params) {
     return { kind, subtype, eventThrow, interrupting, unknown, notes };
   }
   if (kind === "task") {
-    if (take("global")) callProcess = false;
-    if (take("process")) callProcess = true;
     const hasLoop = take("loop");
     const hasSequential = take("sequential") || take("seqmi");
     const hasParallel = take("parallel") || take("parmi");
@@ -219,7 +214,7 @@ function interpretNode(kindRaw, params) {
       take("sub");
       subtype = "eventSub";
       if (take("nonint") || take("noninterrupting")) eventSubInterrupting = false;
-      if (take("int") || take("interrupting")) eventSubInterrupting = true;
+      else if (take("int") || take("interrupting")) eventSubInterrupting = true;
       if (take("parallelmultiple")) eventSubTrigger = "parallelMultiple";
       for (const tr of EVENT_TRIGGERS) {
         if (tr === "none" || tr === "parallelMultiple") continue;
@@ -230,8 +225,9 @@ function interpretNode(kindRaw, params) {
       }
       if (eventSubInterrupting === void 0) eventSubInterrupting = true;
     }
-    const wantsCall = take("call");
-    if (!wantsEventSub && wantsCall) {
+    if (!wantsEventSub && take("call")) {
+      if (take("global")) callProcess = false;
+      else if (take("process")) callProcess = true;
       subtype = "call";
       for (const t of ["user", "manual", "script", "rule"]) {
         if (take(t)) {
@@ -291,7 +287,10 @@ function interpretNode(kindRaw, params) {
     if (take("collection")) collection = true;
     let subtype;
     for (const d of DOC_SUBTYPES) {
-      if (take(d)) subtype = d;
+      if (take(d)) {
+        subtype = d;
+        break;
+      }
     }
     unknown.push(...tokens);
     if (!subtype && unknown[0]) subtype = unknown[0];
@@ -318,9 +317,9 @@ function applyInterpretation(n, interp) {
   n.adhoc = interp.adhoc;
   n.collection = interp.collection;
 }
-function diagnoseInterpretation(interp, kindRaw, id, line) {
+function diagnoseInterpretation(interp, kindRaw, id, line2) {
   const out = [];
-  const at = line !== void 0 ? { line } : {};
+  const at = line2 !== void 0 ? { line: line2 } : {};
   for (const tok of interp.unknown) {
     out.push({
       level: "warning",
@@ -387,6 +386,73 @@ function buildPoolIndex(g) {
     },
     size: g.pools.length
   };
+}
+
+// src/decision-review.ts
+function comparison(text2) {
+  const m = /^([\p{L}_][\p{L}\p{N}_.]*)\s*(<=?|>=?)\s*(\d+)(?:\.(\d+))?$/u.exec(text2.trim());
+  if (!m) return;
+  const fraction = m[4]?.replace(/0+$/, "");
+  const value = m[3].replace(/^0+(?=\d)/, "") + (fraction ? "." + fraction : "");
+  return { field: m[1], op: m[2], value };
+}
+var opposite = { ">": "<=", ">=": "<", "<": ">=", "<=": ">" };
+function yenQuestion(text2) {
+  const match = /^[^0-9?？]*?(\d{1,3}(?:,\d{3})+|\d+)(万|億)?円(以上|以下|未満|超|を超える|を上回る|を下回る)(?:です)?か?[?？]?$/u.exec(text2.normalize("NFKC").replace(/\s/g, ""));
+  if (!match) return;
+  const zeros = match[2] === "\u4E07" ? 4 : match[2] === "\u5104" ? 8 : 0;
+  const value = (match[1].replace(/,/g, "") + "0".repeat(zeros)).replace(/^0+(?=\d)/, "");
+  const op = match[3] === "\u4EE5\u4E0A" ? ">=" : match[3] === "\u4EE5\u4E0B" ? "<=" : match[3] === "\u672A\u6E80" || match[3] === "\u3092\u4E0B\u56DE\u308B" ? "<" : ">";
+  return { value, op };
+}
+function matches(a, b) {
+  return a.value === b.value && a.op === b.op;
+}
+function complementary(a, b) {
+  return a.value === b.value && a.op === opposite[b.op];
+}
+function reviewThreshold(node, branches) {
+  if (branches.length < 2) return [];
+  const guards = branches.map((e) => comparison(e.condition ?? ""));
+  const [a, b] = guards;
+  const result = [];
+  const warn = (code, message) => result.push({
+    level: "warning",
+    code,
+    subject: node.id,
+    message: `${node.id}: ${message}`
+  });
+  const labels = branches.map((e) => e.label?.trim().toLowerCase() ?? "");
+  const ranges = labels.map(yenQuestion);
+  const [first, second] = ranges;
+  if (branches.length > 2) {
+    if (a && guards.every((g) => g?.field === a.field) || ranges.every(Boolean)) {
+      warn("W-241", "Multiple one-sided ranges overlap. Verify the lower and upper limits of each band.");
+    }
+    return result;
+  }
+  if (a && b && a.field === b.field && !complementary(a, b)) {
+    if (a.value === b.value && a.op[0] !== b.op[0]) {
+      warn("W-241", `at ${a.field} = ${a.value}, ${a.op.endsWith("=") ? "both branches apply" : "neither branch applies"}. Confirm which outcome includes equality.`);
+    } else {
+      warn("W-241", `check both ranges of ${a.field} for gaps or overlap. Verify the cutoffs and comparison directions.`);
+    }
+  } else if (first && second && !complementary(first, second)) {
+    warn("W-241", "Check the visible yen ranges for gaps or overlap.");
+  }
+  const question = yenQuestion(node.label);
+  const mismatch = labels.some((label, i) => {
+    const range = ranges[i], guard = guards[i];
+    if (range && guard && !matches(range, guard)) return true;
+    if (!question) return false;
+    if (range && !matches(range, question) && !complementary(range, question)) return true;
+    if (!guard) return false;
+    if (label === "\u306F\u3044" || label === "yes") return !matches(guard, question);
+    if (label === "\u3044\u3044\u3048" || label === "no") return !complementary(guard, question);
+    return false;
+  });
+  if (mismatch) warn("W-242", "Compare the visible yen question, branch labels and guards. Verify units, amounts and equality before delivery.");
+  return result;
 }
 
 // src/validate-ir.ts
@@ -525,7 +591,7 @@ function validateIr(ir) {
   const defaultCount = /* @__PURE__ */ new Map();
   for (const e of ir.edges) {
     if (e.kind !== "seq") continue;
-    if (e.isDefault && e.isConditional) {
+    if (e.isDefault && (e.isConditional || e.condition !== void 0)) {
       out.push({
         level: "warning",
         code: "W-316",
@@ -533,6 +599,13 @@ function validateIr(ir) {
       });
     }
     const src = byId.get(e.from);
+    if (e.condition !== void 0 && src?.kind === "and" && !src.subtype) {
+      out.push({
+        level: "warning",
+        code: "W-316",
+        message: `${e.from} -> ${e.to}: parallel branches cannot depend on a condition. Check which paths must run.`
+      });
+    }
     if (e.isDefault) {
       defaultCount.set(e.from, (defaultCount.get(e.from) ?? 0) + 1);
       const legalSource = src?.kind === "task" || src?.kind === "xor" && (src.subtype === void 0 || src.subtype === "or" || src.subtype === "complex");
@@ -572,7 +645,15 @@ function validateIr(ir) {
         message: `\u30C7\u30FC\u30BF\u95A2\u9023 ${edge.from} -.-> ${edge.to} \u306E\u7AEF\u70B9\u306B\u30B2\u30FC\u30C8\u30A6\u30A7\u30A4\u304C\u3042\u308B\u3002\u30C7\u30FC\u30BF\u3092\u8AAD\u3080\u307E\u305F\u306F\u66F8\u304F\u6D3B\u52D5\u3078\u4ED8\u3051\u66FF\u3048\u308B`
       });
     }
-    if (!source || !target || source.kind === "store" || target.kind === "store") continue;
+    if (!source || !target) continue;
+    if (source.kind === "store" || target.kind === "store") {
+      if (poolOfNode(source.id) !== poolOfNode(target.id)) out.push({
+        level: "warning",
+        code: "W-240",
+        message: `${edge.from} -> ${edge.to}: verify shared store access across participants and its owner. Use a message for an exchange.`
+      });
+      continue;
+    }
     if (source.kind !== "doc" && target.kind !== "doc") continue;
     const sourcePool = poolOfNode(source.id);
     const targetPool = poolOfNode(target.id);
@@ -631,6 +712,63 @@ function validateIr(ir) {
     const incoming = seqIn.get(edge.to) ?? [];
     incoming.push(edge.from);
     seqIn.set(edge.to, incoming);
+  }
+  for (const node of ir.nodes) {
+    if (!isGatewayKind(node.kind)) continue;
+    const branches = ir.edges.filter((e) => e.kind === "seq" && e.from === node.id);
+    if (node.subtype === "event") {
+      const targets = branches.map((e) => byId.get(e.to));
+      const hasReceive = targets.some((n) => n?.kind === "task" && n.subtype === "receive");
+      const invalid = targets.filter((n) => {
+        if (!n || seqIn.get(n.id)?.length !== 1) return true;
+        if (n.kind === "task" && n.subtype === "receive") return ir.nodes.some((b) => b.attachedTo === n.id);
+        return n.kind !== "mid" || n.eventThrow || hasReceive && n.subtype === "message" || !["message", "timer", "signal", "conditional", "multiple"].includes(n.subtype ?? "");
+      });
+      if (branches.length < 2 || invalid.length || branches.some((e) => e.condition !== void 0)) {
+        out.push({
+          level: "warning",
+          code: "W-318",
+          message: `${node.id}: use at least two unconditional paths to dedicated catching events or receive tasks. Do not mix message catches with receive tasks. Check targets [${invalid.map((n) => n?.id).join(", ")}].`
+        });
+      }
+      continue;
+    }
+    if (node.subtype) continue;
+    if (node.kind === "xor") {
+      const captions = branches.filter((e) => !e.isDefault || e.label).map((e) => e.label?.trim());
+      const tests = branches.flatMap((e) => e.condition === void 0 ? [] : [e.condition.trim()]);
+      out.push(...reviewThreshold(node, branches));
+      const missingExit = branches.length < 2 && (seqIn.get(node.id)?.length ?? 0) <= 1;
+      if (missingExit || branches.length > 1 && (captions.some((c) => !c) || new Set(captions).size < captions.length || new Set(tests).size < tests.length)) {
+        out.push({
+          level: "warning",
+          code: "W-238",
+          subject: node.id,
+          message: `${node.id}: check for a missing outcome or indistinguishable branches. Verify each condition and destination, including equality at a threshold.`
+        });
+      }
+    }
+    if (branches.length < 2) continue;
+    const joins = [];
+    for (const branch of branches) {
+      let id = branch.to;
+      const seen = /* @__PURE__ */ new Set([node.id]);
+      while (!seen.has(id) && seqIn.get(id)?.length === 1 && seqOut.get(id)?.length === 1) {
+        seen.add(id);
+        id = seqOut.get(id)[0];
+      }
+      if (!seen.has(id) && (seqIn.get(id)?.length ?? 0) > 1) joins.push(id);
+    }
+    if (joins.length !== branches.length || new Set(joins).size !== 1) continue;
+    const join3 = byId.get(joins[0]);
+    if (join3.subtype && join3.kind !== "task") continue;
+    if (node.kind === "and" && join3.kind !== "and" && join3.kind !== "end" || node.kind === "xor" && join3.kind === "and") {
+      out.push({
+        level: "warning",
+        code: "W-239",
+        message: `${node.id} -> ${join3.id}: ${node.kind === "and" ? "parallel paths can trigger the next step more than once. Must all finish first?" : "the join waits for mutually exclusive paths. Check whether one result is sufficient."}`
+      });
+    }
   }
   const hasReplyCredit = (sourceId, sourcePool, targetPool) => {
     if (sourcePool === void 0) return false;
@@ -695,6 +833,7 @@ function validateIr(ir) {
     out.push({
       level: "warning",
       code: "W-236",
+      subject: `${edge.from}->${edge.to}`,
       message: `${edge.from} \u304B\u3089\u30D7\u30FC\u30EB ${targetPool} \u3078\u306E\u30E1\u30C3\u30BB\u30FC\u30B8\u306B\u3001\u9001\u4FE1\u6D3B\u52D5\u307E\u305F\u306F\u5F8C\u7D9A\u3078\u623B\u308B Message Flow \u304C\u306A\u3044\u3002\u4E00\u65B9\u5411\u901A\u77E5\u304B\u3001\u56DE\u7B54\u5F85\u3061\u306E\u6B20\u843D\u304B\u3092\u78BA\u8A8D\u3059\u308B`
     });
   }
@@ -704,12 +843,22 @@ function validateIr(ir) {
     out.push({
       level: "warning",
       code: "W-105",
+      subject: artifact.id,
       message: `${artifact.id} \u306E\u5BA3\u8A00\u30EC\u30FC\u30F3\u306B\u95A2\u9023\u3059\u308B\u6D3B\u52D5\u304C\u306A\u3044\u3002\u4F5C\u6210\u30FB\u7DAD\u6301\u30FB\u7D71\u5236\u306E\u8CAC\u4EFB\u30EC\u30FC\u30F3\u3092\u78BA\u8A8D\u3059\u308B`
     });
   }
   return out;
 }
 var STRICT_CODES = /* @__PURE__ */ new Set([
+  "W-001",
+  "W-004",
+  "W-007",
+  "W-013",
+  "W-014",
+  "W-102",
+  "W-103",
+  "W-104",
+  "W-106",
   "W-207",
   "W-225",
   "W-310",
@@ -718,7 +867,9 @@ var STRICT_CODES = /* @__PURE__ */ new Set([
   "W-313",
   "W-314",
   "W-315",
-  "W-316"
+  "W-316",
+  "W-317",
+  "W-318"
 ]);
 function applyStrictSemantics(diags, strict2) {
   if (!strict2) return diags;
@@ -738,6 +889,10 @@ function crossMinusLabelEvents(g) {
   const poolIdx = (id) => pools.indexOf(id);
   const nodePoolIdx = (id) => pools.indexOfNode(id);
   for (const e of g.edges) {
+    if (e.kind === "assoc") {
+      const source = nodeById.get(e.from), target = nodeById.get(e.to);
+      if (source?.kind === "start" && source.label && target?.kind === "doc" && source.lane === target.lane && !g.edges.some((peer) => peer.to === source.id || peer.from === source.id && peer !== e && peer.kind !== "seq")) out.add(source.id);
+    }
     if (e.kind !== "msg") continue;
     if (e.fromPool) {
       const fi = poolIdx(e.fromPool);
@@ -762,6 +917,1422 @@ function crossMinusLabelEvents(g) {
     if (vi < ui && v && isEventKind(v.kind)) out.add(v.id);
   }
   return out;
+}
+
+// src/metrics.ts
+var GRID = 8;
+var FONT_SIZE = 14;
+var LINE_H = 20;
+var EDGE_FONT_SIZE = 11;
+var TITLE_FONT_SIZE = 16;
+var ASCII_W = {
+  " ": 278,
+  "!": 278,
+  '"': 355,
+  "#": 556,
+  $: 556,
+  "%": 889,
+  "&": 667,
+  "'": 191,
+  "(": 333,
+  ")": 333,
+  "*": 389,
+  "+": 584,
+  ",": 278,
+  "-": 333,
+  ".": 278,
+  "/": 278,
+  ":": 278,
+  ";": 278,
+  "<": 584,
+  "=": 584,
+  ">": 584,
+  "?": 556,
+  "@": 1015,
+  "[": 278,
+  "\\": 278,
+  "]": 278,
+  "^": 469,
+  _: 556,
+  "`": 333,
+  "{": 334,
+  "|": 260,
+  "}": 334,
+  "~": 584
+};
+var NARROW = new Set(`iljftrI.,;:!|'"()[]`);
+var WIDE = new Set("mwMW@%&");
+function charWidthEm(ch) {
+  const cp = ch.codePointAt(0);
+  if (cp < 128) {
+    if (ASCII_W[ch] !== void 0) return ASCII_W[ch] / 1e3;
+    if (cp >= 48 && cp <= 57) return 0.556;
+    if (NARROW.has(ch)) return 0.24;
+    if (WIDE.has(ch)) return 0.85;
+    if (ch >= "A" && ch <= "Z") return 0.68;
+    return 0.53;
+  }
+  if (cp >= 65377 && cp <= 65439) return 0.5;
+  return 1;
+}
+function measureText(text2, fontSize = FONT_SIZE) {
+  let w = 0;
+  for (const ch of text2) w += charWidthEm(ch);
+  return w * fontSize;
+}
+var KINSOKU_HEAD = new Set(
+  "\u3001\u3002\uFF0C\uFF0E\uFF09\u300D\u300F\u3011\u3009\u300B\u3015\uFF5D\u201D\u2019!?\uFF01\uFF1F\u309D\u309E\u3005\u3041\u3043\u3045\u3047\u3049\u3063\u3083\u3085\u3087\u308E\u30A1\u30A3\u30A5\u30A7\u30A9\u30C3\u30E3\u30E5\u30E7\u30EE\u30FC\u30F5\u30F6\u30FB\u2026\u2025:;\uFF1A\uFF1B,.)]}\u301F"
+);
+var KINSOKU_TAIL = new Set("\uFF08\u300C\u300E\u3010\u3008\u300A\u3014\uFF5B\u201C\u2018([{\u301D");
+function isCjk(ch) {
+  const cp = ch.codePointAt(0);
+  return cp >= 12288 && cp <= 40959 || cp >= 63744 && cp <= 64255 || cp >= 65280 && cp <= 65519;
+}
+function canBreakBefore(chars, i) {
+  if (i <= 0 || i >= chars.length) return false;
+  const prev = chars[i - 1];
+  const next = chars[i];
+  if (KINSOKU_HEAD.has(next)) return false;
+  if (KINSOKU_TAIL.has(prev)) return false;
+  if (prev === " ") return true;
+  if (isCjk(prev) || isCjk(next)) return true;
+  return false;
+}
+function wrapText(text2, maxWidth, fontSize = FONT_SIZE) {
+  const chars = Array.from(text2);
+  if (chars.length === 0) return [];
+  const lines = [];
+  let lineStart = 0;
+  let lineW = 0;
+  let lastBreak = -1;
+  for (let i = 0; i < chars.length; i++) {
+    const w = charWidthEm(chars[i]) * fontSize;
+    if (canBreakBefore(chars, i)) lastBreak = i;
+    if (lineW + w > maxWidth && lineW > 0 && lastBreak > lineStart) {
+      lines.push(chars.slice(lineStart, lastBreak).join("").trimEnd());
+      lineStart = lastBreak;
+      lineW = 0;
+      for (let j = lineStart; j <= i; j++) lineW += charWidthEm(chars[j]) * fontSize;
+      lastBreak = -1;
+      continue;
+    }
+    lineW += w;
+  }
+  lines.push(chars.slice(lineStart).join("").trimEnd());
+  return lines.map((l) => l.replace(/^ +/, ""));
+}
+function quant(v) {
+  return Math.ceil(v / GRID) * GRID;
+}
+
+// src/jis-shapes.ts
+var DATA_SLANT = 14;
+var DISK_RISE = 7;
+var WAVE_INSET = 6;
+var WAVE_CONTROL = 16;
+function balancedLines(label, limit) {
+  const lines = wrapText(label, limit, FONT_SIZE);
+  if (lines.length < 2 || measureText(lines.at(-1)) >= limit / 2) return lines;
+  const target = Math.ceil(measureText(label) / lines.length);
+  for (let width = target; width < limit; width += FONT_SIZE / 2) {
+    const candidate = wrapText(label, width, FONT_SIZE);
+    if (candidate.length === lines.length) {
+      if (candidate.some((line2, i) => new RegExp("\\p{Script=Katakana}$", "u").test(line2) && new RegExp("^\\p{Script=Katakana}", "u").test(candidate[i + 1] ?? ""))) continue;
+      return candidate;
+    }
+  }
+  return lines;
+}
+function phraseLines(label, lines, decision) {
+  if (lines.length > 2 || lines.length === 1 && (decision || measureText(label) <= 104)) return lines;
+  const chars = Array.from(label);
+  const limit = decision ? 126 : 168;
+  let best = Infinity;
+  let result = lines;
+  for (let i = 3; i <= chars.length - 3; i++) {
+    if (!/[をにでへがはしてい]/u.test(chars[i - 1]) || !/[\p{Script=Han}\p{Script=Katakana}0-9０-９]/u.test(chars[i])) continue;
+    const pair = [chars.slice(0, i).join(""), chars.slice(i).join("")];
+    const width = Math.max(...pair.map((line2) => measureText(line2)));
+    if (width <= limit && width < best) {
+      best = width;
+      result = pair;
+    }
+  }
+  return result;
+}
+function jisCell(n, singleExit, entries, compact = false) {
+  const label = n.label || (n.kind === "start" ? "Start" : n.kind === "end" ? "End" : "");
+  const normal = label ? balancedLines(label, n.kind === "xor" ? 126 : 168) : [];
+  const lines = compact && (n.kind === "task" || n.kind === "xor") ? phraseLines(label, normal, n.kind === "xor") : normal;
+  const labelW = Math.max(0, ...lines.map((line2) => measureText(line2)));
+  const labelH = lines.length * LINE_H;
+  const cell = (width, height) => {
+    const shapeW = quant(width), shapeH = quant(height);
+    return {
+      id: n.id,
+      shapeW,
+      shapeH,
+      labelLines: lines,
+      labelW,
+      labelH,
+      labelSide: "inside",
+      leftExt: shapeW / 2,
+      rightExt: shapeW / 2,
+      topExt: shapeH / 2,
+      bottomExt: shapeH / 2
+    };
+  };
+  switch (n.kind) {
+    case "start":
+    case "end": {
+      const h = quant(Math.max(40, labelH + 18));
+      return cell(Math.max(120, labelW + h), h);
+    }
+    case "task":
+      return cell(Math.max(compact ? 104 : 128, labelW + (n.subtype === "call" || n.subtype === "sub" ? 44 : 28)), Math.max(48, labelH + 20));
+    case "and":
+      return cell(Math.max(88, labelW + 24), lines.length ? labelH + 16 : entries > 2 ? 32 : 8);
+    case "xor": {
+      if (!label) {
+        if (!singleExit) return cell(64, 48);
+        const diameter = entries >= 4 ? 48 : entries === 3 ? 40 : 32;
+        return cell(diameter, diameter);
+      }
+      const w = Math.max(136, labelW + 16 + 2 * (labelH + 4));
+      return cell(w, w / 2);
+    }
+    case "doc":
+      return cell(Math.max(128, labelW + (n.subtype ? 2 * DATA_SLANT + 16 : 24)), Math.max(48, labelH + 28));
+    case "store":
+      return cell(Math.max(128, labelW + 24), labelH + 40);
+    default:
+      return void 0;
+  }
+}
+function jisInset(n, side, off, transposed = false) {
+  const w = transposed ? n.h : n.w, h = transposed ? n.w : n.h;
+  if (transposed) side = { left: "top", right: "bottom", top: "left", bottom: "right" }[side];
+  const lateral = side === "left" || side === "right";
+  const t = Math.max(0, Math.min(1, 0.5 + off / (lateral ? h : w)));
+  switch (n.kind) {
+    case "start":
+    case "end": {
+      const r = h / 2;
+      const d = Math.max(0, Math.abs(off) - (lateral ? 0 : w / 2 - r));
+      return r - Math.sqrt(Math.max(0, r * r - d * d));
+    }
+    case "xor":
+      if (isJisConnector(n)) return w / 2 - Math.sqrt(Math.max(0, (w / 2) ** 2 - off ** 2));
+      return Math.abs(off) * (lateral ? w / h : h / w);
+    case "doc":
+      if (n.subtype === "input" || n.subtype === "output") {
+        if (lateral) return DATA_SLANT * (side === "left" ? 1 - t : t);
+        return h * Math.max(0, 1 - (side === "top" ? t : 1 - t) * w / DATA_SLANT);
+      }
+      return side === "bottom" ? WAVE_INSET - 3 * WAVE_CONTROL * t * (1 - t) * (1 - 2 * t) : 0;
+    case "store":
+      return lateral ? 0 : DISK_RISE * (1 - Math.sqrt(Math.max(0, 1 - (off * 2 / w) ** 2)));
+    default:
+      return 0;
+  }
+}
+function isJisConnector(n) {
+  return n.kind === "xor" && !n.label && n.w === n.h;
+}
+
+// src/wire.ts
+function wire(g, rp, co, orientation = "horizontal", titleShift = 0) {
+  const vertical = orientation === "vertical";
+  const edgeById = new Map(g.edges.map((e) => [e.id, e]));
+  const nodeById = new Map(g.nodes.map((n) => [n.id, n]));
+  const siblingIndex = /* @__PURE__ */ new Map();
+  const siblingCount = /* @__PURE__ */ new Map();
+  for (const plan of rp.plans) {
+    const e = edgeById.get(plan.edgeId);
+    if (!e.label) continue;
+    const key2 = `${e.from}:${plan.fromSide}`;
+    siblingIndex.set(e.id, siblingCount.get(key2) ?? 0);
+    siblingCount.set(key2, (siblingCount.get(key2) ?? 0) + 1);
+  }
+  const out = [];
+  for (const plan of rp.plans) {
+    const e = edgeById.get(plan.edgeId);
+    const resolved = plan.points.map((sp) => resolve(sp, co, rp));
+    if (!e.fromPool && resolved.length > 1) {
+      resolved[0] = clipToShape(resolved[0], co.nodeGeom.get(e.from), plan.fromSide, vertical);
+    }
+    if (!e.toPool && resolved.length > 1) {
+      const last = resolved.length - 1;
+      resolved[last] = clipToShape(resolved[last], co.nodeGeom.get(e.to), plan.toSide, vertical);
+    }
+    const logical = simplify(resolved);
+    const pts = vertical ? logical.map((p) => ({ x: p.y, y: p.x + titleShift })) : logical;
+    out.push({
+      id: e.id,
+      kind: e.kind,
+      from: e.from,
+      to: e.to,
+      label: e.label,
+      fromPool: e.fromPool,
+      toPool: e.toPool,
+      points: pts,
+      labelPos: e.label ? labelPos(
+        pts,
+        e.label,
+        e.isReturn,
+        siblingIndex.get(e.id) ?? 0,
+        isGatewayKind(nodeById.get(e.from)?.kind ?? "task") && !e.onSpine,
+        vertical,
+        e.kind === "msg"
+      ) : void 0,
+      onSpine: e.onSpine,
+      isReturn: e.isReturn,
+      provisional: e.provisional,
+      mainHint: e.mainHint,
+      returnHint: e.returnHint,
+      isDefault: e.isDefault,
+      isConditional: e.isConditional,
+      assocKind: e.assocKind
+    });
+  }
+  return out;
+}
+function clipToShape(p, n, side, vertical) {
+  const dx = p.x - n.cx;
+  const dy = p.y - n.cy;
+  if (n.labelSide === "inside") {
+    const lateral = side === "left" || side === "right";
+    const inset = jisInset(n, side, lateral ? dy : dx, vertical);
+    return lateral ? { x: n.cx + (side === "left" ? -1 : 1) * (n.w / 2 - inset), y: p.y } : { x: p.x, y: n.cy + (side === "top" ? -1 : 1) * (n.h / 2 - inset) };
+  }
+  if (isEventKind(n.kind)) {
+    const rx = n.w / 2;
+    const ry = n.h / 2;
+    if (side === "left" || side === "right") {
+      const x = rx * Math.sqrt(Math.max(0, 1 - dy * dy / (ry * ry)));
+      return { x: n.cx + (side === "right" ? x : -x), y: p.y };
+    }
+    const y = ry * Math.sqrt(Math.max(0, 1 - dx * dx / (rx * rx)));
+    return { x: p.x, y: n.cy + (side === "bottom" ? y : -y) };
+  }
+  if (isGatewayKind(n.kind)) {
+    const hw = n.w / 2;
+    const hh = n.h / 2;
+    if (side === "left" || side === "right") {
+      const x = hw * Math.max(0, 1 - Math.abs(dy) / hh);
+      return { x: n.cx + (side === "right" ? x : -x), y: p.y };
+    }
+    const y = hh * Math.max(0, 1 - Math.abs(dx) / hw);
+    return { x: p.x, y: n.cy + (side === "bottom" ? y : -y) };
+  }
+  return p;
+}
+function resolve(sp, co, rp) {
+  const laneG = (id) => co.lanes.find((l) => l.id === id);
+  let x;
+  switch (sp.x.t) {
+    case "portX":
+      x = co.portPt(sp.x.id, sp.x.side).x;
+      break;
+    case "gutter":
+      x = co.gutterX(sp.x.g, sp.x.side, rp.gutterRunTrack.get(sp.x.run) ?? 0);
+      break;
+    case "nodeCX":
+      x = co.nodeGeom.get(sp.x.id).cx + (sp.x.offset ?? 0);
+      break;
+  }
+  let y;
+  switch (sp.y.t) {
+    case "portY":
+      y = co.portPt(sp.y.id, sp.y.side).y;
+      break;
+    case "nodeCY":
+      y = co.nodeGeom.get(sp.y.id).cy + (sp.y.offset ?? 0);
+      break;
+    case "portStubY": {
+      const py = co.portPt(sp.y.id, sp.y.side).y;
+      y = py + (sp.y.side === "bottom" ? sp.y.offset : -sp.y.offset);
+      break;
+    }
+    case "channel":
+      y = co.channelY(sp.y.lane, sp.y.row, rp.channelRunTrack.get(sp.y.run) ?? 0);
+      break;
+    case "poolChannel":
+      y = co.poolChannelY(sp.y.gap, rp.poolGapRunTrack.get(sp.y.run) ?? 0);
+      break;
+    case "rowMid":
+      y = co.rowMid.get(`${sp.y.lane}:${sp.y.row}`);
+      break;
+    case "laneEdge": {
+      const lg = laneG(sp.y.lane);
+      y = sp.y.edge === "top" ? lg.y : lg.y + lg.h;
+      break;
+    }
+  }
+  return { x, y };
+}
+function simplify(pts) {
+  const dedup = [];
+  for (const p of pts) {
+    const last = dedup[dedup.length - 1];
+    if (last && Math.abs(last.x - p.x) < 0.01 && Math.abs(last.y - p.y) < 0.01) continue;
+    dedup.push(p);
+  }
+  const out = [];
+  for (let i = 0; i < dedup.length; i++) {
+    const a = out[out.length - 1];
+    const b = dedup[i];
+    const c = dedup[i + 1];
+    if (a && c && (a.x === b.x && b.x === c.x || a.y === b.y && b.y === c.y)) continue;
+    out.push(b);
+  }
+  return out;
+}
+var HOP_MARGIN = 12;
+var CROSS_EPS = 4;
+function computeHops(edges) {
+  const hits = [];
+  for (let i = 0; i < edges.length; i++) {
+    for (let j = i + 1; j < edges.length; j++) {
+      const e1 = edges[i];
+      const e2 = edges[j];
+      for (let s1 = 0; s1 + 1 < e1.points.length; s1++) {
+        for (let s2 = 0; s2 + 1 < e2.points.length; s2++) {
+          const cross = segCross(e1.points[s1], e1.points[s1 + 1], e2.points[s2], e2.points[s2 + 1]);
+          if (!cross) continue;
+          const h1 = Math.abs(e1.points[s1].y - e1.points[s1 + 1].y) < 0.01;
+          hits.push({ e: e1, seg: s1, horizontal: h1, a: e1.points[s1], b: e1.points[s1 + 1], x: cross.x, y: cross.y });
+          hits.push({ e: e2, seg: s2, horizontal: !h1, a: e2.points[s2], b: e2.points[s2 + 1], x: cross.x, y: cross.y });
+        }
+      }
+    }
+  }
+  const byPoint = /* @__PURE__ */ new Map();
+  for (const hit of hits) {
+    const key2 = `${hit.x},${hit.y}`;
+    const list = byPoint.get(key2) ?? [];
+    list.push(hit);
+    byPoint.set(key2, list);
+  }
+  for (const group2 of byPoint.values()) {
+    const x = group2[0].x;
+    const y = group2[0].y;
+    const bundles = /* @__PURE__ */ new Map();
+    for (const hit of group2) {
+      const bkey = `${hit.horizontal ? "h" : "v"}:${hit.horizontal ? hit.a.y : hit.a.x}`;
+      const list = bundles.get(bkey) ?? [];
+      if (!list.some((h) => h.e === hit.e && h.seg === hit.seg)) list.push(hit);
+      bundles.set(bkey, list);
+    }
+    const all = [...bundles.values()];
+    const hasSpine = (b) => b.some((h) => h.e.onSpine);
+    const canHop = (b) => b.some((h) => !h.e.onSpine && hopEndClear(h, x, y));
+    let hoppers;
+    if (all.some(hasSpine)) hoppers = all.filter((b) => !hasSpine(b));
+    else {
+      const horiz = all.filter((b) => b[0].horizontal);
+      hoppers = horiz.length > 0 ? horiz : all;
+    }
+    if (!hoppers.some(canHop)) {
+      const other = all.filter((b) => !hoppers.includes(b));
+      if (other.some(canHop)) hoppers = other;
+      else continue;
+    }
+    const seen = /* @__PURE__ */ new Set();
+    for (const bundle of hoppers) {
+      for (const hit of bundle) {
+        if (hit.e.onSpine || !hopEndClear(hit, x, y)) continue;
+        const id = `${hit.e.id}:${hit.seg}:${x}:${y}`;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        (hit.e.hops ??= []).push({ seg: hit.seg, x, y });
+      }
+    }
+  }
+}
+function hopEndClear(hit, x, y) {
+  const dist = hit.horizontal ? Math.min(Math.abs(x - hit.a.x), Math.abs(x - hit.b.x)) : Math.min(Math.abs(y - hit.a.y), Math.abs(y - hit.b.y));
+  return dist >= HOP_MARGIN;
+}
+function segCross(a1, a2, b1, b2) {
+  const aH = Math.abs(a1.y - a2.y) < 0.01;
+  const bH = Math.abs(b1.y - b2.y) < 0.01;
+  if (aH === bH) return null;
+  const [h1, h2, v1, v2] = aH ? [a1, a2, b1, b2] : [b1, b2, a1, a2];
+  const x = v1.x;
+  const y = h1.y;
+  const [hx0, hx1] = h1.x < h2.x ? [h1.x, h2.x] : [h2.x, h1.x];
+  const [vy0, vy1] = v1.y < v2.y ? [v1.y, v2.y] : [v2.y, v1.y];
+  if (x < hx0 + CROSS_EPS || x > hx1 - CROSS_EPS) return null;
+  if (y < vy0 + CROSS_EPS || y > vy1 - CROSS_EPS) return null;
+  return { x, y };
+}
+function labelPos(pts, label, isReturn, sibling, preferBranchSeg, vertical = false, sourceFirst = false) {
+  const w = measureText(label, EDGE_FONT_SIZE);
+  const a = pts[0];
+  const b = pts[1] ?? a;
+  const stack = (base) => sibling === 0 ? base : { x: base.x, y: base.y + (EDGE_FONT_SIZE + 11) + (sibling - 1) * (EDGE_FONT_SIZE + 5) };
+  const isV = (p, q) => Math.abs(p.x - q.x) < 0.01;
+  const isH = (p, q) => Math.abs(p.y - q.y) < 0.01;
+  if (vertical) {
+    if (!isReturn && isV(a, b) && Math.abs(b.y - a.y) >= 24) {
+      return stack({ x: a.x + 8, y: a.y + (b.y > a.y ? 10 : -10 - EDGE_FONT_SIZE) });
+    }
+    if (!isReturn && preferBranchSeg) {
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const p = pts[i];
+        const q = pts[i + 1];
+        if (isH(p, q) && Math.abs(q.x - p.x) >= 16) {
+          const x = q.x > p.x ? p.x + 6 : p.x - 6 - w;
+          return { x, y: p.y - 6 - EDGE_FONT_SIZE };
+        }
+      }
+    }
+    if (!isReturn && sourceFirst && isH(a, b) && Math.abs(b.x - a.x) >= w + 12) {
+      const x = b.x > a.x ? a.x + 6 : a.x - 6 - w;
+      return stack({ x, y: a.y - 6 - EDGE_FONT_SIZE });
+    }
+    const minDy = isReturn ? 36 : 24;
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const p = pts[i];
+      const q = pts[i + 1];
+      if (isV(p, q) && Math.abs(q.y - p.y) >= minDy) {
+        return stack({ x: p.x + 8, y: p.y + (q.y > p.y ? 6 : -6 - EDGE_FONT_SIZE) });
+      }
+    }
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const p = pts[i];
+      const q = pts[i + 1];
+      if (isH(p, q) && Math.abs(q.x - p.x) >= 16) {
+        const x = q.x > p.x ? p.x + 6 : p.x - 6 - w;
+        return stack({ x, y: p.y - 6 - EDGE_FONT_SIZE });
+      }
+    }
+    return stack({ x: a.x + 6, y: Math.min(a.y, b.y) - 6 - EDGE_FONT_SIZE });
+  }
+  if (!isReturn && isV(a, b) && Math.abs(b.y - a.y) >= 24) {
+    return stack({ x: a.x + 8, y: a.y + (b.y > a.y ? 10 : -10 - EDGE_FONT_SIZE) });
+  }
+  if (!isReturn && preferBranchSeg) {
+    for (let i = 0; i + 1 < pts.length; i++) {
+      const p = pts[i];
+      const q = pts[i + 1];
+      if (isV(p, q) && Math.abs(q.y - p.y) >= 16) {
+        return { x: p.x + 8, y: p.y + Math.sign(q.y - p.y) * 10 - EDGE_FONT_SIZE / 2 };
+      }
+    }
+  }
+  const minDx = isReturn ? 36 : 16;
+  for (let i = 0; i + 1 < pts.length; i++) {
+    const p = pts[i];
+    const q = pts[i + 1];
+    if (isH(p, q) && Math.abs(q.x - p.x) >= minDx) {
+      const x = q.x > p.x ? p.x + 6 : p.x - 6 - w;
+      return stack({ x, y: p.y - 6 - EDGE_FONT_SIZE });
+    }
+  }
+  return stack({ x: Math.min(a.x, b.x) + 6, y: a.y - 6 - EDGE_FONT_SIZE });
+}
+
+// src/route-intersections.ts
+function rawHits(edges) {
+  const hits = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (let i = 0; i < edges.length; i++) {
+    for (let j = i + 1; j < edges.length; j++) {
+      const e1 = edges[i];
+      const e2 = edges[j];
+      for (let s1 = 0; s1 + 1 < e1.points.length; s1++) {
+        for (let s2 = 0; s2 + 1 < e2.points.length; s2++) {
+          const cross = segCross(
+            e1.points[s1],
+            e1.points[s1 + 1],
+            e2.points[s2],
+            e2.points[s2 + 1]
+          );
+          if (!cross) continue;
+          const [a, b] = e1.id < e2.id ? [e1.id, e2.id] : [e2.id, e1.id];
+          const key2 = `${a}|${b}|${cross.x}|${cross.y}`;
+          if (seen.has(key2)) continue;
+          seen.add(key2);
+          hits.push({ a, b, x: cross.x, y: cross.y, spine: e1.onSpine || e2.onSpine });
+        }
+      }
+    }
+  }
+  return hits;
+}
+
+// src/measure.ts
+var TASK_MIN_W = 80;
+var TASK_MAX_TEXT_W = 96;
+var TASK_MIN_H = 56;
+var TASK_PAD_X = 14;
+var TASK_PAD_Y = 12;
+var GW_SIZE = 44;
+var EVENT_R = 16;
+var OUT_LABEL_FONT = 12;
+var OUT_LABEL_LINE_H = 16;
+var OUT_LABEL_MAX_W = 152;
+var OUT_LABEL_GAP = 6;
+var BOUNDARY_LABEL_CLEAR = 8;
+function boundaryExtent(n, orientation) {
+  const lines = n.label === "" ? [] : wrapText(n.label, OUT_LABEL_MAX_W, OUT_LABEL_FONT);
+  if (lines.length === 0) return { hang: EVENT_R + 4, reach: EVENT_R, shift: 0 };
+  const labelW = Math.max(0, ...lines.map((l) => measureText(l, OUT_LABEL_FONT)));
+  const labelH = lines.length * OUT_LABEL_LINE_H;
+  const along = orientation === "vertical" ? labelH : labelW;
+  const across = orientation === "vertical" ? labelW : labelH;
+  return {
+    hang: Math.max(EVENT_R + 4, BOUNDARY_LABEL_CLEAR + across),
+    reach: EVENT_R + OUT_LABEL_GAP + along,
+    shift: BOUNDARY_LABEL_CLEAR + across / 2
+  };
+}
+function measureNodes(nodes, labelCrossMinus = /* @__PURE__ */ new Set(), orientation = "horizontal", style2 = "bpmn", edges = [], compact = false) {
+  const hanging = /* @__PURE__ */ new Map();
+  for (const n of nodes) {
+    if (!isAttachedBoundary(n) || !n.attachedTo) continue;
+    const h = hanging.get(n.attachedTo) ?? { minus: 0, plus: 0, reach: 0 };
+    const ext = boundaryExtent(n, orientation);
+    if (n.boundarySide === "top") h.minus = Math.max(h.minus, ext.hang);
+    else h.plus = Math.max(h.plus, ext.hang);
+    h.reach = Math.max(h.reach, ext.reach);
+    hanging.set(n.attachedTo, h);
+  }
+  const outgoing = /* @__PURE__ */ new Map();
+  const incoming = /* @__PURE__ */ new Map();
+  if (style2 === "jis") {
+    for (const e of edges) {
+      if (e.kind !== "seq") continue;
+      outgoing.set(e.from, (outgoing.get(e.from) ?? 0) + 1);
+      incoming.set(e.to, (incoming.get(e.to) ?? 0) + 1);
+    }
+  }
+  const cells2 = /* @__PURE__ */ new Map();
+  for (const n of nodes) {
+    const cell = (style2 === "jis" ? jisCell(n, outgoing.get(n.id) === 1, incoming.get(n.id) ?? 0, compact) : void 0) ?? measureNode(n, labelCrossMinus.has(n.id), orientation, hanging.get(n.id), compact);
+    if (isAttachedBoundary(n)) {
+      cell.labelSide = orientation === "vertical" ? "bottom" : "right";
+      const { shift } = boundaryExtent(n, orientation);
+      cell.labelShift = n.boundarySide === "top" ? -shift : shift;
+    }
+    cells2.set(n.id, cell);
+  }
+  return cells2;
+}
+function measureNode(n, labelCrossMinus, orientation, hang, compact = false) {
+  if (n.kind === "task") {
+    let lines2 = wrapText(n.label, TASK_MAX_TEXT_W, FONT_SIZE);
+    const textW = Math.max(0, ...lines2.map((l) => measureText(l, FONT_SIZE)));
+    if (lines2.length === 2 && /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u.test(n.label)) {
+      const parts = /^(.{1,5}[をでにへがと])([\p{Script=Han}\p{Script=Katakana}].{1,5})$/u.exec(n.label);
+      if (parts && parts.slice(1).every((s) => measureText(s) <= textW)) lines2 = parts.slice(1);
+    }
+    let boxTextW = textW;
+    if (compact && !hang && lines2.length === 1 && textW > 64 && /^[a-zA-Z]+(?: [a-zA-Z]+)+$/.test(n.label)) {
+      const wrapped = wrapText(n.label, 64);
+      if (wrapped.length === 2 && wrapped.every((l) => measureText(l) >= 24 && measureText(l) <= 72)) {
+        lines2 = wrapped;
+        boxTextW = Math.max(...lines2.map((l) => measureText(l)));
+      }
+    }
+    const labelW2 = Math.max(0, ...lines2.map((l) => measureText(l)));
+    const topPad = hasTopTaskIcon(n) ? 12 : 0;
+    const bottomPad = hasBottomActivityMarker(n) ? 14 : 0;
+    const shapeW = quant(Math.max(TASK_MIN_W, boxTextW + TASK_PAD_X * 2));
+    const shapeH = quant(Math.max(TASK_MIN_H, lines2.length * LINE_H + TASK_PAD_Y * 2 + topPad + bottomPad));
+    let topExt = shapeH / 2;
+    let bottomExt = shapeH / 2;
+    let leftExt = shapeW / 2;
+    let rightExt = shapeW / 2;
+    if (hang) {
+      if (orientation === "vertical") {
+        rightExt += hang.plus;
+        leftExt += hang.minus;
+        bottomExt = Math.max(bottomExt, shapeH / 2 + hang.reach);
+      } else {
+        bottomExt += hang.plus;
+        topExt += hang.minus;
+        rightExt = Math.max(rightExt, shapeW / 2 + hang.reach);
+      }
+    }
+    return {
+      id: n.id,
+      shapeW,
+      shapeH,
+      topExt,
+      bottomExt,
+      leftExt,
+      rightExt,
+      labelLines: lines2,
+      labelW: labelW2,
+      labelH: lines2.length * LINE_H
+    };
+  }
+  let lines = n.label === "" ? [] : wrapText(n.label, OUT_LABEL_MAX_W, OUT_LABEL_FONT);
+  if (compact && !isAttachedBoundary(n) && (isGatewayKind(n.kind) || n.kind === "mid" || n.kind === "start" || n.kind === "end") && /^[A-Za-z0-9 ?-]+$/.test(n.label)) {
+    const candidate = wrapText(n.label, TASK_MAX_TEXT_W, OUT_LABEL_FONT);
+    if (candidate.length === 2 && candidate.every((line2) => measureText(line2, OUT_LABEL_FONT) >= 24)) lines = candidate;
+  }
+  if (isGatewayKind(n.kind) && lines.length > 1 && orientation === "horizontal") {
+    const target = Math.ceil(measureText(n.label, OUT_LABEL_FONT) / lines.length);
+    for (let limit = target; limit < OUT_LABEL_MAX_W; limit += OUT_LABEL_FONT / 2) {
+      const candidate = wrapText(n.label, limit, OUT_LABEL_FONT);
+      if (candidate.length === lines.length) {
+        lines = candidate;
+        break;
+      }
+    }
+  }
+  const labelW = Math.max(0, ...lines.map((l) => measureText(l, OUT_LABEL_FONT)));
+  const labelH = lines.length * OUT_LABEL_LINE_H;
+  if (n.kind === "store") {
+    const w = 44;
+    const h = 44;
+    return {
+      id: n.id,
+      shapeW: w,
+      shapeH: h,
+      topExt: h / 2,
+      bottomExt: h / 2 + (lines.length ? labelH + OUT_LABEL_GAP : 0),
+      leftExt: w / 2,
+      rightExt: Math.max(w / 2, 6 + labelW),
+      labelLines: lines,
+      labelW,
+      labelH
+    };
+  }
+  if (n.kind === "note") {
+    let noteLines = wrapText(n.label, 140, OUT_LABEL_FONT);
+    if (orientation === "horizontal" && noteLines.length > 1 && noteLines.at(-1).length === 1 && n.label.includes("\u3001")) {
+      const grouped = [];
+      for (const part of n.label.split(/(?<=、)/u)) {
+        const last = grouped.at(-1);
+        if (last && measureText(last + part, OUT_LABEL_FONT) <= 140) grouped[grouped.length - 1] += part;
+        else grouped.push(part);
+      }
+      if (grouped.length === noteLines.length && grouped.every((s) => measureText(s, OUT_LABEL_FONT) <= 140)) noteLines = grouped;
+    }
+    const w = Math.max(48, 10 + Math.max(0, ...noteLines.map((l) => measureText(l, OUT_LABEL_FONT))));
+    const h = Math.max(28, noteLines.length * OUT_LABEL_LINE_H + 8);
+    return {
+      id: n.id,
+      shapeW: quant(w),
+      shapeH: quant(h),
+      topExt: quant(h) / 2,
+      bottomExt: quant(h) / 2,
+      leftExt: quant(w) / 2,
+      rightExt: quant(w) / 2,
+      labelLines: noteLines,
+      labelW: w - 10,
+      labelH: noteLines.length * OUT_LABEL_LINE_H
+    };
+  }
+  if (n.kind === "group") {
+    const groupLines = wrapText(n.label, 140, OUT_LABEL_FONT);
+    const w = Math.max(72, 16 + Math.max(0, ...groupLines.map((l) => measureText(l, OUT_LABEL_FONT))));
+    const h = Math.max(40, groupLines.length * OUT_LABEL_LINE_H + 16);
+    return {
+      id: n.id,
+      shapeW: quant(w),
+      shapeH: quant(h),
+      topExt: quant(h) / 2,
+      bottomExt: quant(h) / 2,
+      leftExt: quant(w) / 2,
+      rightExt: quant(w) / 2,
+      labelLines: groupLines,
+      labelW: w - 16,
+      labelH: groupLines.length * OUT_LABEL_LINE_H
+    };
+  }
+  if (n.kind === "doc") {
+    const w = n.subtype === "message" ? 36 : 40;
+    const h = n.subtype === "message" ? 28 : 48;
+    const extraBottom = n.collection ? 8 : 0;
+    return {
+      id: n.id,
+      shapeW: w,
+      shapeH: h + extraBottom,
+      topExt: (h + extraBottom) / 2,
+      bottomExt: (h + extraBottom) / 2 + (lines.length ? labelH + OUT_LABEL_GAP : 0),
+      leftExt: w / 2,
+      rightExt: Math.max(w / 2, 6 + labelW),
+      labelLines: lines,
+      labelW,
+      labelH
+    };
+  }
+  if (isGatewayKind(n.kind)) {
+    const half = GW_SIZE / 2;
+    return {
+      id: n.id,
+      shapeW: GW_SIZE,
+      shapeH: GW_SIZE,
+      topExt: half + (lines.length ? labelH + OUT_LABEL_GAP : 0),
+      bottomExt: half,
+      leftExt: Math.max(half, 8 + labelW),
+      rightExt: half,
+      labelLines: lines,
+      labelW,
+      labelH
+    };
+  }
+  if (orientation === "vertical") {
+    const sideExt = lines.length ? labelW + OUT_LABEL_GAP : 0;
+    return {
+      id: n.id,
+      shapeW: EVENT_R * 2,
+      shapeH: EVENT_R * 2,
+      topExt: Math.max(EVENT_R, labelH / 2),
+      bottomExt: Math.max(EVENT_R, labelH / 2),
+      leftExt: EVENT_R + (labelCrossMinus ? sideExt : 0),
+      rightExt: EVENT_R + (labelCrossMinus ? 0 : sideExt),
+      labelLines: lines,
+      labelW,
+      labelH,
+      labelSide: labelCrossMinus ? "left" : "right"
+    };
+  }
+  const labelExt = lines.length ? labelH + OUT_LABEL_GAP : 0;
+  return {
+    id: n.id,
+    shapeW: EVENT_R * 2,
+    shapeH: EVENT_R * 2,
+    topExt: EVENT_R + (labelCrossMinus ? labelExt : 0),
+    bottomExt: EVENT_R + (labelCrossMinus ? 0 : labelExt),
+    leftExt: Math.max(EVENT_R, labelW / 2),
+    rightExt: Math.max(EVENT_R, labelW / 2),
+    labelLines: lines,
+    labelW,
+    labelH,
+    labelSide: labelCrossMinus ? "top" : "bottom"
+  };
+}
+
+// src/node-labels.ts
+function externalNodeLabel(n) {
+  if (n.labelSide === "inside" || ["task", "note", "group"].includes(n.kind) || n.labelLines.length === 0) return void 0;
+  const w = Math.max(...n.labelLines.map((line2) => measureText(line2, OUT_LABEL_FONT)));
+  const h = n.labelLines.length * OUT_LABEL_LINE_H;
+  let x, y, anchor2;
+  if (n.kind === "xor" || n.kind === "and") {
+    x = n.cx - 8;
+    y = n.y - 6 - h;
+    anchor2 = "end";
+  } else if (n.kind === "doc" || n.kind === "store") {
+    x = n.cx + 6;
+    y = n.y + n.h + 4;
+    anchor2 = "start";
+  } else if (n.labelSide === "left" || n.labelSide === "right") {
+    x = n.labelSide === "left" ? n.x - 6 : n.x + n.w + 6;
+    y = n.cy + (n.labelShift ?? 0) - h / 2;
+    anchor2 = n.labelSide === "left" ? "end" : "start";
+  } else {
+    x = n.cx + (n.attachedTo ? 0 : n.labelShift ?? 0);
+    y = n.labelSide === "top" ? n.y - 6 - h : n.y + n.h + 6;
+    anchor2 = "middle";
+  }
+  return { x, anchor: anchor2, box: { x: x - (anchor2 === "end" ? w : anchor2 === "middle" ? w / 2 : 0), y, w, h } };
+}
+function nodeObstacles(n) {
+  const label = externalNodeLabel(n);
+  return [{ x: n.x, y: n.y, w: n.w, h: n.h }, ...label ? [label.box] : []];
+}
+function segmentLabelHit(a, b, box) {
+  const loX = Math.max(Math.min(a.x, b.x), box.x), hiX = Math.min(Math.max(a.x, b.x), box.x + box.w);
+  const loY = Math.max(Math.min(a.y, b.y), box.y), hiY = Math.min(Math.max(a.y, b.y), box.y + box.h);
+  if (a.y === b.y && a.y > box.y && a.y < box.y + box.h && hiX > loX) return { x: (loX + hiX) / 2, y: a.y };
+  if (a.x === b.x && a.x > box.x && a.x < box.x + box.w && hiY > loY) return { x: a.x, y: (loY + hiY) / 2 };
+  return void 0;
+}
+function inspectNodeLabelRoutes(g) {
+  const labels = g.nodes.flatMap((n) => {
+    const label = externalNodeLabel(n);
+    return label ? [{ id: n.id, box: label.box }] : [];
+  });
+  const hits = [];
+  for (const edge of g.edges) for (const label of labels) {
+    for (let i = 0; i + 1 < edge.points.length; i++) {
+      const point = segmentLabelHit(edge.points[i], edge.points[i + 1], label.box);
+      if (point) {
+        hits.push({ edgeId: edge.id, nodeId: label.id, segment: i, point });
+        break;
+      }
+    }
+  }
+  return hits;
+}
+
+// src/edge-labels.ts
+var LABEL_H = EDGE_FONT_SIZE + 4;
+var EDGE_CLEARANCE = 1;
+var AMBIG_GAP = 8;
+var START_ALONG_BAND = 80;
+function currentLabelScore([outside, node, label, sequence, other], ambiguity2, ownHits, farBand) {
+  return [outside, node, label, ambiguity2, sequence, other, ownHits, farBand, 0, 0, 0, 0, 0];
+}
+function edgeLabelBox(e) {
+  if (!e.label || !e.labelPos) return void 0;
+  return {
+    x: e.labelPos.x,
+    y: e.labelPos.y,
+    w: measureText(e.label, EDGE_FONT_SIZE),
+    h: LABEL_H
+  };
+}
+function placeEdgeLabels(geometry) {
+  const obstacles = geometry.nodes.flatMap(nodeObstacles);
+  const vertical = geometry.orientation === "vertical";
+  const dividers = [...new Set(geometry.lanes.flatMap((lane) => vertical ? [lane.x, lane.x + lane.w] : [lane.y, lane.y + lane.h]))];
+  const onDivider = (box) => {
+    const start = vertical ? box.x : box.y;
+    const end = start + (vertical ? box.w : box.h);
+    return dividers.some((value) => start < value + 3 && end > value - 3);
+  };
+  const distanceBand = (e, box) => Math.floor(startDist(e, box) / START_ALONG_BAND) + (onDivider(box) ? 0.5 : 0);
+  const placed = [];
+  const rank = (e) => e.kind === "seq" ? 0 : e.kind === "assoc" ? 1 : 2;
+  const labels = geometry.edges.filter((e) => e.label && e.labelPos).map((e, index) => ({ e, index })).sort((a, b) => rank(a.e) - rank(b.e) || a.index - b.index);
+  let moved = 0;
+  let kept = 0;
+  let fallback = 0;
+  for (const { e } of labels) {
+    const current = edgeLabelBox(e);
+    const curExternal = externalHits(geometry, e, current, obstacles, placed);
+    const curAmb = ambiguity(geometry, e, current);
+    const detached = !vertical && e.kind === "seq" && ownDist(e, current) > 12;
+    if (!detached && curExternal.every((n) => n === 0) && curAmb === 0 && startDist(e, current) <= 160 && !onDivider(current)) {
+      placed.push(current);
+      kept++;
+      continue;
+    }
+    const selectBest = (cands) => {
+      let best2;
+      for (const candidate of cands) {
+        const box = { x: candidate.pos.x, y: candidate.pos.y, w: current.w, h: LABEL_H };
+        const [outside, node, labelHit, sequence, other] = externalHits(geometry, e, box, obstacles, placed);
+        let ownHits = 0;
+        for (let i = 0; i + 1 < e.points.length; i++) {
+          if (i === candidate.segment) continue;
+          if (intersects(box, segmentBox(e.points[i], e.points[i + 1]), EDGE_CLEARANCE)) ownHits++;
+        }
+        const score2 = [
+          outside,
+          node,
+          labelHit,
+          ambiguity(geometry, e, box),
+          sequence,
+          other,
+          ownHits,
+          distanceBand(e, box),
+          Math.floor(candidate.along / START_ALONG_BAND),
+          candidate.segment,
+          candidate.overflow,
+          candidate.offsetRank,
+          candidate.order
+        ];
+        if (!best2 || compareScore(score2, best2.score) < 0) best2 = { score: score2, pos: candidate.pos };
+      }
+      return best2;
+    };
+    let best = selectBest(labelCandidates(e, current.w, geometry));
+    if (best && (best.score.slice(0, 7).some((n) => n > 0) || (best.score[10] ?? 0) > 0)) {
+      const wide = selectBest(labelCandidates(e, current.w, geometry, true));
+      if (wide && compareScore(wide.score, best.score) < 0) best = wide;
+    }
+    let curOwnHits = 0;
+    for (let i = 0; i + 1 < e.points.length; i++) {
+      if (intersects(current, segmentBox(e.points[i], e.points[i + 1]), EDGE_CLEARANCE)) curOwnHits++;
+    }
+    const currentScore = currentLabelScore(
+      curExternal,
+      curAmb,
+      curOwnHits,
+      detached ? Infinity : distanceBand(e, current)
+    );
+    if (best && compareScore(best.score, currentScore) < 0) {
+      e.labelPos = best.pos;
+      placed.push(edgeLabelBox(e));
+      moved++;
+    } else {
+      placed.push(current);
+      fallback++;
+    }
+  }
+  return { moved, kept, fallback, ...inspectEdgeLabels(geometry) };
+}
+function inspectEdgeLabels(geometry) {
+  const obstacles = geometry.nodes.flatMap((n) => nodeObstacles(n).map((box) => ({ id: n.id, box })));
+  const labels = geometry.edges.flatMap((e) => {
+    const box = edgeLabelBox(e);
+    return box ? [{ e, box }] : [];
+  });
+  let nodeHits = 0;
+  let edgeHits = 0;
+  let labelHits = 0;
+  let stolen = 0;
+  let ambiguous = 0;
+  const details = [];
+  for (let li = 0; li < labels.length; li++) {
+    const current = labels[li];
+    for (const obstacle of obstacles) {
+      if (!intersects(current.box, obstacle.box)) continue;
+      nodeHits++;
+      details.push(`${current.e.id}:node:${obstacle.id}`);
+    }
+    for (const other2 of geometry.edges) {
+      if (other2.id === current.e.id) continue;
+      if (!edgeIntersectsBox(other2, current.box)) continue;
+      edgeHits++;
+      details.push(`${current.e.id}:edge:${other2.id}`);
+    }
+    for (let mi = li + 1; mi < labels.length; mi++) {
+      const other2 = labels[mi];
+      if (!intersects(current.box, other2.box)) continue;
+      labelHits++;
+      details.push(`${current.e.id}:label:${other2.e.id}`);
+    }
+    const own = ownDist(current.e, current.box);
+    const other = otherDist(geometry, current.e, current.box);
+    if (other < own) stolen++;
+    if (other < own + AMBIG_GAP) ambiguous++;
+  }
+  return { nodeHits, edgeHits, labelHits, stolen, ambiguous, details };
+}
+function prefixLength(pts, seg) {
+  let n = 0;
+  for (let i = 0; i < seg; i++) {
+    const a = pts[i], b = pts[i + 1];
+    n += Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
+  }
+  return n;
+}
+function alongAnchors(p, q, pad, box, minOff) {
+  const len = Math.abs(q - p);
+  const dir = q >= p ? 1 : -1;
+  const at = (off) => dir > 0 ? p + off : p - off - box;
+  const out = [];
+  for (let off = minOff; off <= 96 && off < len; off += 8) out.push(at(off));
+  if (len >= 120) out.push(at(0.15 * len), at(0.3 * len));
+  out.push((p + q) / 2 - box / 2);
+  out.push(dir > 0 ? q - pad - box : q + pad);
+  const seen = /* @__PURE__ */ new Set();
+  return out.filter((v) => {
+    const k = Math.round(v * 2);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+function labelCandidates(e, width, geometry, full = false) {
+  const candidates = [];
+  const source = geometry.nodes.find((n) => n.id === e.from);
+  const restrictGatewayBranch = !e.isReturn && e.kind === "seq" && !e.onSpine && (source?.kind === "xor" || source?.kind === "and");
+  let order = 0;
+  const extra = e.kind === "msg" && /[a-z]/i.test(e.label ?? "") ? Math.ceil(width * 0.2) : 0;
+  const hOffsets = [[6, 0], [2, 1], [20, 2], [34, 3]];
+  const vOffsets = [[8, 0], [2, 1], [22, 2], [36, 3]];
+  for (let i = 0; i + 1 < e.points.length; i++) {
+    if (restrictGatewayBranch && !full && i > 3) break;
+    const a = e.points[i];
+    const b = e.points[i + 1];
+    const spans = full ? [{ p: a, q: b }] : uniqueSubsegments(e, i, geometry.edges);
+    const base = prefixLength(e.points, i);
+    for (const { p, q } of spans) {
+      const horizontal = Math.abs(p.y - q.y) < 0.01;
+      if (horizontal) {
+        const lo = Math.min(p.x, q.x);
+        const hi = Math.max(p.x, q.x);
+        const anchors = alongAnchors(p.x, q.x, 6, width, 6);
+        for (const [offset, offsetRank] of hOffsets) {
+          for (const x of anchors) {
+            const overflow = Math.max(0, lo - x) + Math.max(0, x + width - hi);
+            const along = base + Math.abs(x + width / 2 - a.x);
+            candidates.push({ pos: { x, y: p.y - offset - LABEL_H }, segment: i, overflow, offsetRank, order: order++, along });
+            candidates.push({ pos: { x, y: p.y + offset }, segment: i, overflow, offsetRank, order: order++, along });
+          }
+        }
+      } else {
+        const lo = Math.min(p.y, q.y);
+        const hi = Math.max(p.y, q.y);
+        const anchors = alongAnchors(p.y, q.y, 10, LABEL_H, 10);
+        for (const [offset, offsetRank] of vOffsets) {
+          for (const y of anchors) {
+            const overflow = Math.max(0, lo - y) + Math.max(0, y + LABEL_H - hi);
+            const along = base + Math.abs(y + LABEL_H / 2 - a.y);
+            candidates.push({ pos: { x: p.x + offset, y }, segment: i, overflow, offsetRank, order: order++, along });
+            candidates.push({ pos: { x: p.x - offset - width - extra, y }, segment: i, overflow, offsetRank, order: order++, along });
+          }
+        }
+      }
+    }
+  }
+  return candidates;
+}
+function externalHits(geometry, e, box, obstacles, placed) {
+  const outside = box.x < 0 || box.y < 0 || box.x + box.w > geometry.width || box.y + box.h > geometry.height ? 1 : 0;
+  const node = obstacles.reduce((n, obstacle) => n + Number(intersects(box, obstacle)), 0);
+  const label = placed.reduce((n, other2) => n + Number(intersects(box, other2)), 0);
+  let sequence = 0;
+  let other = 0;
+  for (const edge of geometry.edges) {
+    if (edge.id === e.id || !edgeIntersectsBox(edge, box)) continue;
+    if (edge.kind === "seq") sequence++;
+    else other++;
+  }
+  return [outside, node, label, sequence, other];
+}
+function ambiguity(geometry, e, box) {
+  return otherDist(geometry, e, box) < ownDist(e, box) + AMBIG_GAP ? 1 : 0;
+}
+function startDist(e, box) {
+  const start = e.points[0];
+  return Math.abs(box.x + box.w / 2 - start.x) + Math.abs(box.y + box.h / 2 - start.y);
+}
+function uniqueSubsegments(e, i, edges) {
+  const a = e.points[i];
+  const b = e.points[i + 1];
+  const horizontal = Math.abs(a.y - b.y) < 0.01;
+  const lo = horizontal ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
+  const hi = horizontal ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
+  if (hi - lo < 12) return [];
+  const line2 = horizontal ? a.y : a.x;
+  const cuts = [];
+  for (const other of edges) {
+    if (other.id === e.id) continue;
+    for (let j = 0; j + 1 < other.points.length; j++) {
+      const p = other.points[j];
+      const q = other.points[j + 1];
+      const otherH = Math.abs(p.y - q.y) < 0.01;
+      if (otherH !== horizontal) continue;
+      if (Math.abs((otherH ? p.y : p.x) - line2) > 0.5) continue;
+      const oLo = otherH ? Math.min(p.x, q.x) : Math.min(p.y, q.y);
+      const oHi = otherH ? Math.max(p.x, q.x) : Math.max(p.y, q.y);
+      const cLo = Math.max(lo, oLo);
+      const cHi = Math.min(hi, oHi);
+      if (cHi - cLo > 4) cuts.push({ lo: cLo, hi: cHi });
+    }
+  }
+  const forward = horizontal ? b.x >= a.x : b.y >= a.y;
+  return subtractRanges(lo, hi, cuts).map((range) => {
+    if (horizontal) {
+      return forward ? { p: { x: range.lo, y: line2 }, q: { x: range.hi, y: line2 } } : { p: { x: range.hi, y: line2 }, q: { x: range.lo, y: line2 } };
+    }
+    return forward ? { p: { x: line2, y: range.lo }, q: { x: line2, y: range.hi } } : { p: { x: line2, y: range.hi }, q: { x: line2, y: range.lo } };
+  });
+}
+function subtractRanges(lo, hi, cuts) {
+  const sorted = cuts.map((c) => ({ lo: Math.max(lo, c.lo), hi: Math.min(hi, c.hi) })).filter((c) => c.hi > c.lo).sort((a, b) => a.lo - b.lo || a.hi - b.hi);
+  const out = [];
+  let cur = lo;
+  for (const cut of sorted) {
+    if (cut.lo > cur) out.push({ lo: cur, hi: cut.lo });
+    cur = Math.max(cur, cut.hi);
+  }
+  if (cur < hi) out.push({ lo: cur, hi });
+  return out.filter((range) => range.hi - range.lo >= 12);
+}
+function ownDist(e, box) {
+  let own = Number.POSITIVE_INFINITY;
+  for (let i = 0; i + 1 < e.points.length; i++) {
+    own = Math.min(own, boxSegDist(box, e.points[i], e.points[i + 1]));
+  }
+  return own;
+}
+function otherDist(geometry, e, box) {
+  let other = Number.POSITIVE_INFINITY;
+  for (const o of geometry.edges) {
+    if (o.id === e.id) continue;
+    for (let i = 0; i + 1 < o.points.length; i++) {
+      other = Math.min(other, boxSegDist(box, o.points[i], o.points[i + 1]));
+      if (other === 0) return 0;
+    }
+  }
+  return other;
+}
+function boxSegDist(box, a, b) {
+  const sb = segmentBox(a, b);
+  const dx = Math.max(sb.x - (box.x + box.w), box.x - (sb.x + sb.w), 0);
+  const dy = Math.max(sb.y - (box.y + box.h), box.y - (sb.y + sb.h), 0);
+  return Math.hypot(dx, dy);
+}
+function edgeIntersectsBox(edge, box, pad = EDGE_CLEARANCE) {
+  for (let i = 0; i + 1 < edge.points.length; i++) {
+    if (intersects(box, segmentBox(edge.points[i], edge.points[i + 1]), pad)) return true;
+  }
+  return false;
+}
+function segmentBox(a, b) {
+  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
+}
+function intersects(a, b, pad = 0) {
+  return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
+}
+function clearMessageCaptions(g) {
+  const messages = g.edges.filter((e) => e.kind === "msg");
+  if (!messages.length) return false;
+  let changed = false;
+  for (const n of g.nodes) {
+    if (n.kind !== "mid" || n.attachedTo || n.labelShift) continue;
+    const box = externalNodeLabel(n)?.box;
+    if (!box || !messages.some((e) => edgeIntersectsBox(e, box, 8))) continue;
+    const lane = g.lanes.find((l) => l.id === n.lane);
+    const vertical = g.orientation === "vertical";
+    const obstacles = g.nodes.filter((other) => other !== n).flatMap(nodeObstacles);
+    for (const labelShift of [8, -8, 12, -12]) {
+      const next = externalNodeLabel({ ...n, labelShift }).box;
+      if (next.x < lane.x + (vertical ? 0 : g.headerW) + 4 || next.x + next.w > lane.x + lane.w - 4 || next.y < lane.y + (vertical ? g.headerW : 0) + 4 || next.y + next.h > lane.y + lane.h - 4 || obstacles.some((obstacle) => intersects(next, obstacle, 6))) continue;
+      if (g.edges.some((e) => {
+        const label = edgeLabelBox(e);
+        return label && intersects(next, label, 6) || edgeIntersectsBox(e, next, e.kind === "msg" ? 10 : 4);
+      })) continue;
+      n.labelShift = labelShift;
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+function compareScore(a, b) {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
+}
+
+// src/lane-order.ts
+function minimumOrder(weights) {
+  const n = weights.length;
+  const full = (1 << n) - 1;
+  const cuts = new Float64Array(full + 1);
+  const count = new Uint8Array(full + 1);
+  const degree = weights.map((row) => row.reduce((a, b) => a + b, 0));
+  for (let mask = 1; mask <= full; mask++) {
+    const bit = mask & -mask, added = 31 - Math.clz32(bit);
+    const smaller = mask ^ bit;
+    count[mask] = count[smaller] + 1;
+    let cut = cuts[smaller] + degree[added];
+    for (let rest = smaller; rest; rest &= rest - 1) {
+      cut -= 2 * weights[added][31 - Math.clz32(rest & -rest)];
+    }
+    cuts[mask] = cut;
+  }
+  const cost = new Float64Array(full + 1);
+  const next = new Uint8Array(full);
+  const scale = n * (n - 1) / 2 + 1;
+  for (let mask = full - 1; mask >= 0; mask--) {
+    let best = Infinity;
+    for (let rest = full ^ mask; rest; rest &= rest - 1) {
+      const bit = rest & -rest;
+      const index = 31 - Math.clz32(bit);
+      const inversions = count[mask >>> index + 1];
+      const total = cost[mask | bit] + inversions;
+      if (total < best) {
+        best = total;
+        next[mask] = index;
+      }
+    }
+    cost[mask] = best + scale * cuts[mask];
+  }
+  const result = [];
+  for (let mask = 0; mask !== full; mask |= 1 << next[mask]) result.push(next[mask]);
+  return result;
+}
+function laneOrderCandidate(ir) {
+  const lanes = ir.lanes.slice();
+  const changes = [];
+  const roles = new Map(ir.nodes.map((n) => [n.id, n.lane]));
+  for (const pool of new Set(ir.lanes.map((l) => l.pool))) {
+    const order = ir.lanes.filter((l) => l.pool === pool && !l.blackbox).map((l) => l.id);
+    if (order.length < 3 || order.length > 16) continue;
+    const index = new Map(order.map((id, i) => [id, i]));
+    const weights = order.map(() => order.map(() => 0));
+    const pairs = [];
+    for (const edge of ir.edges) {
+      if (edge.kind !== "seq") continue;
+      const a = index.get(roles.get(edge.from));
+      const b = index.get(roles.get(edge.to));
+      if (a === void 0 || b === void 0 || a === b) continue;
+      weights[a][b]++;
+      weights[b][a]++;
+      pairs.push([a, b]);
+    }
+    const initial = pairs.reduce((sum, [a, b]) => sum + Math.abs(a - b) - 1, 0);
+    if (!initial) continue;
+    const best = minimumOrder(weights);
+    const reduced = pairs.reduce((sum, [a, b]) => sum + Math.abs(best.indexOf(a) - best.indexOf(b)) - 1, 0);
+    if (reduced >= initial) continue;
+    const positions = order.map((id) => ir.lanes.findIndex((lane) => lane.id === id));
+    best.forEach((i, j) => {
+      lanes[positions[j]] = ir.lanes[positions[i]];
+    });
+    changes.push(`${best.map((i) => order[i]).join(" / ")} (intervening lanes on handoffs: ${initial} -> ${reduced})`);
+  }
+  return changes.length ? { lanes, changes } : void 0;
+}
+function laneMetrics(g) {
+  let length = 0, bends = 0;
+  for (const edge of g.edges) {
+    for (let i = 1; i < edge.points.length; i++) {
+      const a = edge.points[i - 1], b = edge.points[i];
+      length += Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
+      if (i > 1 && edge.points[i - 2].x === a.x !== (a.x === b.x)) bends++;
+    }
+  }
+  const labels = inspectEdgeLabels(g);
+  return {
+    crossings: rawHits(g.edges).length,
+    bends,
+    length: Math.round(length),
+    nodeLabels: inspectNodeLabelRoutes(g).length,
+    nodeHits: labels.nodeHits,
+    edgeHits: labels.edgeHits,
+    labelHits: labels.labelHits,
+    stolen: labels.stolen,
+    ambiguous: labels.ambiguous
+  };
+}
+
+// src/handoffs.ts
+function alignHandoffs(g, p, mode) {
+  const rank = new Map(g.lanes.map((lane, i) => [lane.id, i]));
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+  const occupancy = Array(p.maxCol + 1).fill(0);
+  for (const c of p.col.values()) occupancy[c]++;
+  const aligned = /* @__PURE__ */ new Set();
+  for (const e of g.edges) {
+    if (e.kind !== "seq" || e.isReturn || mode !== "decisions" && e.label || e.condition || e.isConditional || e.isDefault) continue;
+    const a = byId.get(e.from), b = byId.get(e.to);
+    if (!a || !b) continue;
+    const i = rank.get(a.lane), j = rank.get(b.lane);
+    if (Math.abs(i - j) !== 1 || g.lanes[i].pool !== g.lanes[j].pool) continue;
+    const left = p.col.get(a.id), right = p.col.get(b.id);
+    if (right !== left + 1 || occupancy[left] !== 1 || occupancy[right] !== 1 || aligned.has(left) || aligned.has(right + 1)) continue;
+    if (mode === "decisions") {
+      if (a.kind !== "xor" || b.kind !== "xor" || !a.label || !b.label || g.edges.some((peer) => peer !== e && peer.to === b.id)) continue;
+      const alternate = g.edges.filter((peer) => peer !== e && peer.from === a.id);
+      const approval = g.edges.filter((peer) => peer.from === b.id);
+      if (alternate.length !== 1 || approval.length !== 2 || alternate[0].kind !== "seq" || alternate[0].isReturn || !approval.some((peer) => peer.kind === "seq" && peer.isReturn) || !approval.some((peer) => peer.kind === "seq" && !peer.isReturn && peer.to === alternate[0].to)) continue;
+    } else if (mode === "joins") {
+      if (a.kind !== "xor" || b.kind !== "and" || a.label || b.label || g.edges.some((peer) => peer !== e && peer.from === a.id) || ![a, b].every((n) => g.edges.filter((peer) => peer.to === n.id && peer.kind === "seq" && !peer.isReturn).length >= 2)) continue;
+    } else {
+      if (a.kind !== "start" && a.kind !== "task" || b.kind !== "task" && b.kind !== "end" && b.kind !== "xor") continue;
+      const incoming = g.edges.filter((peer) => peer.to === b.id && peer !== e);
+      if (incoming.length) {
+        const bypass = incoming[0], split = byId.get(bypass.from);
+        if (incoming.length !== 1 || a.kind !== "task" || b.kind !== "xor" || b.label || bypass.kind !== "seq" || bypass.isReturn || split?.kind !== "xor" || split.lane !== b.lane || !g.edges.some((side) => side.from === split.id && side.to === a.id && side.kind === "seq" && !side.isReturn)) continue;
+      }
+      if (g.edges.some((peer) => peer !== e && (peer.from === a.id || peer.kind !== "seq" && (peer.to === a.id || peer.from === b.id)))) continue;
+    }
+    aligned.add(right);
+  }
+  return mergeColumns(p, aligned);
+}
+function compactEmptyColumns(p) {
+  const used = new Set(p.col.values());
+  const empty = /* @__PURE__ */ new Set();
+  for (let i = 1; i < p.maxCol; i++) if (!used.has(i)) empty.add(i);
+  return mergeColumns(p, empty);
+}
+function mergeColumns(p, aligned) {
+  if (!aligned.size) return;
+  let removed = 0;
+  const remap = Array.from({ length: p.maxCol + 1 }, (_, i) => {
+    if (aligned.has(i)) removed++;
+    return i - removed;
+  });
+  const col = new Map([...p.col].map(([id, c]) => [id, remap[c]]));
+  const reserved = new Map([...p.reserved].map(([lane, intervals]) => [
+    lane,
+    intervals.map((r) => ({ row: r.row, c0: remap[r.c0], c1: remap[r.c1] }))
+  ]));
+  return { ...p, col, reserved, maxCol: p.maxCol - removed };
+}
+function shorterRuns(before, after, requireFewerTurns = true) {
+  let saved = 0;
+  let fewerTurns = false;
+  for (const [i, e] of after.edges.entries()) {
+    const old = before.edges[i];
+    if (e.points.length > old.points.length) return false;
+    if (e.points.length < old.points.length) fewerTurns = true;
+    saved += distance(old.points) - distance(e.points);
+  }
+  return (!requireFewerTurns || fewerTurns) && saved > 0;
+}
+function directReflow(before, after) {
+  const detour = (p) => distance(p) - distance([p[0], p.at(-1)]);
+  return after.edges.every((edge, i) => {
+    const old = before.edges[i];
+    return edge.points.length <= old.points.length && detour(edge.points) <= detour(old.points) + 0.01;
+  });
+}
+function distance(points) {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1], b = points[i];
+    total += Math.abs(a.x - b.x) + Math.abs(a.y - b.y);
+  }
+  return total;
+}
+
+// src/jis-placement.ts
+function alignJisBranchEnds(g, p) {
+  const byId = new Map(g.nodes.map((n) => [n.id, n]));
+  const rank = new Map(g.lanes.map((lane, i) => [lane.id, i]));
+  const col = new Map(p.col);
+  const reserved = new Map(p.reserved);
+  let changed = false;
+  for (const a of g.nodes) {
+    if (a.kind !== "xor") continue;
+    const outgoing = g.edges.filter((e) => e.from === a.id);
+    if (outgoing.length !== 2 || outgoing.some((e) => e.kind !== "seq" || e.isReturn)) continue;
+    const side = outgoing.find((e) => byId.get(e.to)?.lane !== a.lane);
+    if (!side || !outgoing.some((e) => byId.get(e.to)?.lane === a.lane)) continue;
+    const b = byId.get(side.to);
+    if (b.kind !== "task" || Math.abs(rank.get(a.lane) - rank.get(b.lane)) !== 1) continue;
+    const following = g.edges.find((e) => e.from === b.id && e.kind === "seq" && !e.isReturn);
+    const end = following && byId.get(following.to);
+    if (!end || end.kind !== "end" || b.lane !== end.lane || g.edges.some((e) => e !== side && e !== following && (e.from === b.id || e.to === b.id || e.from === end.id || e.to === end.id))) continue;
+    const start = col.get(a.id), row = p.row.get(b.id);
+    if (col.get(b.id) !== start + 1 || col.get(end.id) !== start + 2 || p.row.get(end.id) !== row) continue;
+    const tracks = reserved.get(b.lane);
+    const run = tracks.find((t) => t.row === row && t.c0 === start + 1 && t.c1 === start + 2);
+    if (!run || tracks.some((t) => t.c0 <= start && t.c1 >= start)) continue;
+    col.set(b.id, start);
+    col.set(end.id, start + 1);
+    reserved.set(b.lane, tracks.map((t) => t === run ? { row, c0: start, c1: start + 1 } : t));
+    changed = true;
+  }
+  if (!changed) return;
+  return { ...p, col, reserved, maxCol: Math.max(...col.values()) };
+}
+
+// src/jis-validation.ts
+function checkJis(ir) {
+  const issues = [];
+  function unsupported(id, feature) {
+    issues.push({
+      level: "error",
+      code: "E-540",
+      message: `${id}: ${feature} has no supported JIS-style mapping. Use -bpmn.`
+    });
+  }
+  for (const n of ir.nodes) {
+    const type = n.subtype ? `${n.kind}(${n.subtype})` : n.kind;
+    if (n.loop || n.compensation || n.adhoc || n.collection) {
+      unsupported(n.id, `${type} with ${n.loop || (n.collection ? "collection" : n.adhoc ? "ad hoc" : "compensation")} marker`);
+    } else if ((n.kind === "start" || n.kind === "end") && n.subtype === "message" && n.label.trim()) {
+      issues.push({
+        level: "warning",
+        code: "W-541",
+        message: `${n.id}: JIS terminal uses text only. Check that the label conveys the message event.`
+      });
+    } else if (n.kind === "boundary" || n.kind === "mid" || (n.kind === "start" || n.kind === "end") && n.subtype && n.subtype !== "none" || (n.kind === "and" || n.kind === "xor") && n.subtype || n.kind === "task" && (n.subtype === "transaction" || n.subtype === "eventSub") || n.kind === "doc" && n.subtype === "message") {
+      unsupported(n.id, type);
+    }
+  }
+  return issues;
 }
 
 // src/parse.ts
@@ -790,7 +2361,7 @@ function parse(source) {
   const laneByKey = /* @__PURE__ */ new Map();
   const laneById = /* @__PURE__ */ new Map();
   const nodeById = /* @__PURE__ */ new Map();
-  const ensureLane = (declaredId, label, line) => {
+  const ensureLane = (declaredId, label, line2) => {
     const key2 = JSON.stringify([currentPool ?? null, declaredId]);
     const found = laneByKey.get(key2);
     if (found) return found;
@@ -802,6 +2373,19 @@ function parse(source) {
     return lane;
   };
   const inlineLabels = /* @__PURE__ */ new Map();
+  const rememberLabel = (id, label, line2) => {
+    if (label === void 0) return;
+    const previous = inlineLabels.get(id);
+    if (previous && previous.label !== label) {
+      diags.push({
+        level: "warning",
+        code: "W-104",
+        line: line2,
+        message: `Conflicting inline labels for ${id} on lines ${previous.line} and ${line2}. Declare the node once.`
+      });
+    }
+    inlineLabels.set(id, { label, line: line2 });
+  };
   const lines = source.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
@@ -847,8 +2431,16 @@ function parse(source) {
         diags.push({ level: "error", code: "E-009", message: "pool \u306B\u30E9\u30D9\u30EB\u304C\u306A\u3044", line: lineNo });
         continue;
       }
-      if (!pools.some((pl) => pl.id === id)) {
+      const previous = pools.find((pl) => pl.id === id);
+      if (!previous) {
         pools.push({ id, label, declIndex: declIndex++ });
+      } else if (rest !== id && previous.label !== label) {
+        diags.push({
+          level: "warning",
+          code: "W-106",
+          line: lineNo,
+          message: `Pool ${id} already names [${previous.label}]. Use a separate ID for [${label}].`
+        });
       } else {
         diags.push({ level: "warning", code: "W-010", message: `pool ${id} \u304C\u518D\u5BA3\u8A00\u3002\u7D9A\u304D\u3068\u3057\u3066\u6271\u3046`, line: lineNo });
       }
@@ -864,7 +2456,15 @@ function parse(source) {
         continue;
       }
       const key2 = JSON.stringify([currentPool ?? null, id]);
-      if (laneByKey.has(key2)) {
+      const previous = laneByKey.get(key2);
+      if (previous && rest !== id && previous.label !== label) {
+        diags.push({
+          level: "warning",
+          code: "W-106",
+          line: lineNo,
+          message: `Lane ${id} already names [${previous.label}]. Use a separate ID for [${label}].`
+        });
+      } else if (previous) {
         diags.push({ level: "warning", code: "W-003", message: `lane ${label} \u304C\u91CD\u8907\u5BA3\u8A00\u3002\u540C\u4E00\u30EC\u30FC\u30F3\u306B\u5408\u6D41`, line: lineNo });
       }
       currentLane = ensureLane(id, label, lineNo).id;
@@ -877,8 +2477,8 @@ function parse(source) {
         diags.push({ level: "warning", code: "W-004", message: `\u81EA\u5DF1\u30EB\u30FC\u30D7 ${from} -> ${from} \u306F v1 \u975E\u5BFE\u5FDC\u3002\u7121\u8996`, line: lineNo });
         continue;
       }
-      if (fromLabel !== void 0) inlineLabels.set(from, { label: fromLabel, line: lineNo });
-      if (toLabel !== void 0) inlineLabels.set(to, { label: toLabel, line: lineNo });
+      rememberLabel(from, fromLabel, lineNo);
+      rememberLabel(to, toLabel, lineNo);
       const { kind, mainHint, isDefault, returnHint, assocKind } = classifyArrow(arrow);
       edges.push({
         id: `e${edges.length}_${from}_${to}`,
@@ -945,7 +2545,7 @@ function parse(source) {
       nodeById.set(id, node);
       continue;
     }
-    diags.push({ level: "warning", code: "W-007", message: `\u89E3\u91C8\u3067\u304D\u306A\u3044\u884C\u3092\u7121\u8996: ${text2}`, line: lineNo });
+    diags.push({ level: "warning", code: "W-007", message: "Unrecognized statement. Write one declaration or one edge per line.", line: lineNo });
   }
   const poolIds = new Set(pools.map((pl) => pl.id));
   for (const e of edges) {
@@ -969,8 +2569,8 @@ function parse(source) {
       }
       if (!nodeById.has(ref)) {
         const other = ref === e.from ? e.to : e.from;
-        const anchor = nodeById.get(other);
-        const lane = anchor?.lane ?? lanes[0]?.id ?? ensureLane("\uFF1F", "\uFF1F", 0).id;
+        const anchor2 = nodeById.get(other);
+        const lane = anchor2?.lane ?? lanes[0]?.id ?? ensureLane("\uFF1F", "\uFF1F", 0).id;
         const kind = e.kind === "assoc" ? "doc" : "task";
         const inline = inlineLabels.get(ref);
         diags.push({
@@ -995,7 +2595,7 @@ function parse(source) {
   }
   for (const [ref, inline] of inlineLabels) {
     const n = nodeById.get(ref);
-    if (n && !n.provisional && n.label !== inline.label) {
+    if (n && n.label !== inline.label) {
       diags.push({
         level: "warning",
         code: "W-104",
@@ -1095,6 +2695,14 @@ function parse(source) {
   for (const e of edges) {
     if (!e.label) continue;
     const condition = /^\[if\s+("(?:[^"\\]|\\.)*"|[^\]]+)\]\s*(.*)$/u.exec(e.label);
+    if (/^\[if(?:\s|\]|$)/u.test(e.label) && (!condition || e.kind !== "seq")) {
+      diags.push({
+        level: "warning",
+        code: "W-317",
+        message: `${e.from} -> ${e.to}: use [if expression] on a sequence flow only.`
+      });
+      continue;
+    }
     if (condition && e.kind === "seq") {
       e.condition = condition[1].trim();
       if (e.condition.startsWith('"')) {
@@ -1104,6 +2712,11 @@ function parse(source) {
           diags.push({ level: "error", code: "E-209", message: `${e.id}: \u6761\u4EF6\u306E\u5F15\u7528\u6587\u5B57\u5217\u304C\u4E0D\u6B63` });
         }
       }
+      if (!e.condition.trim()) diags.push({
+        level: "warning",
+        code: "W-317",
+        message: `${e.from} -> ${e.to}: the condition is empty.`
+      });
       e.label = condition[2].trim() || e.condition;
       e.isConditional = !isGatewayKind(nodeById.get(e.from).kind);
       continue;
@@ -1156,15 +2769,23 @@ function uniqueId(base, taken) {
   while (taken.has(`${base}_${n}`)) n++;
   return `${base}_${n}`;
 }
-function stripComment(line) {
+function stripComment(line2) {
   let bracketDepth = 0;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
+  for (let i = 0; i < line2.length; i++) {
+    const ch = line2[i];
     if (ch === "[") bracketDepth++;
     else if (ch === "]" && bracketDepth > 0) bracketDepth--;
-    else if (ch === "#" && bracketDepth === 0) return line.slice(0, i);
+    else if (ch === "#" && bracketDepth === 0) {
+      if (i === 0 || !line2.slice(0, i).trim()) return line2.slice(0, i);
+      if (line2[i - 1] === "\\") {
+        line2 = line2.slice(0, i - 1) + line2.slice(i);
+        i--;
+      } else if (!new RegExp("\\p{N}", "u").test(line2[i + 1] ?? "") || !line2.slice(0, i).includes(":")) {
+        return line2.slice(0, i);
+      }
+    }
   }
-  return line;
+  return line2;
 }
 
 // src/normalize.ts
@@ -1485,13 +3106,14 @@ var REPEAT_COL_GAP = 5;
 var REPEAT_LANE_GAP = 2;
 function repeatDistantDocuments(nodes, edges, ir, nodeById, allocateNodeId, nextDecl, report) {
   const laneIndex = new Map(ir.lanes.map((l, i) => [l.id, i]));
+  const { poolOfLane } = buildPoolIndex(ir);
   const col = provisionalColumns(nodes, edges);
   for (const d of [...nodes]) {
     if (d.kind !== "doc" && d.kind !== "store") continue;
     const touching = edges.filter((e) => e.from === d.id || e.to === d.id);
     if (touching.some((e) => e.kind !== "assoc" || e.fromPool || e.toPool)) continue;
     const refs = touching.map((e) => ({ e, p: nodeById.get(e.from === d.id ? e.to : e.from) }));
-    if (refs.length < 2 || refs.some((r) => !r.p || isDocLike(r.p.kind))) continue;
+    if (refs.length < 2 || refs.some((r) => !r.p || isDocLike(r.p.kind) || poolOfLane(r.p.lane) !== poolOfLane(d.lane))) continue;
     const at = (r) => col.get(r.p.id) ?? 0;
     const laneOf = (r) => laneIndex.get(r.p.lane) ?? 0;
     refs.sort((a, b) => at(a) - at(b) || a.e.declIndex - b.e.declIndex);
@@ -1509,17 +3131,16 @@ function repeatDistantDocuments(nodes, edges, ir, nodeById, allocateNodeId, next
       clusters.push([r]);
     }
     if (clusters.length < 2) continue;
+    const primary = Math.max(0, clusters.findIndex((cluster) => cluster.some((r) => r.p.lane === d.lane)));
+    let copyIndex = 1;
     clusters.forEach((cluster, i) => {
-      const anchor = cluster.find((r) => r.e.to === d.id)?.p ?? cluster[0].p;
-      if (i === 0) {
-        d.lane = anchor.lane;
-        return;
-      }
-      const id = allocateNodeId(`${d.id}__${i + 1}`);
+      if (i === primary) return;
+      const anchor2 = cluster.find((r) => r.e.to === d.id)?.p ?? cluster[0].p;
+      const id = allocateNodeId(`${d.id}__${++copyIndex}`);
       const copy = {
         ...d,
         id,
-        lane: anchor.lane,
+        lane: anchor2.lane,
         declIndex: nextDecl(),
         synthetic: true,
         repeatOf: d.id,
@@ -1672,7 +3293,7 @@ function electReturns(nodes, edges, report, strict2) {
     if (e.isReturn) continue;
     outAdj.get(sourceOf(e.from))?.push(e);
   }
-  const hasIn = new Set(edges.map((e) => e.to));
+  const hasIn = new Set(layering.map((e) => e.to));
   const roots = [
     ...nodes.filter((n) => !hasIn.has(n.id)).sort((a, b) => a.declIndex - b.declIndex),
     ...nodes.filter((n) => hasIn.has(n.id)).sort((a, b) => a.declIndex - b.declIndex)
@@ -1701,632 +3322,6 @@ function electReturns(nodes, edges, report, strict2) {
       }
     }
   }
-}
-
-// src/metrics.ts
-var GRID = 8;
-var FONT_SIZE = 14;
-var LINE_H = 20;
-var EDGE_FONT_SIZE = 11;
-var TITLE_FONT_SIZE = 16;
-var ASCII_W = {
-  " ": 278,
-  "!": 278,
-  '"': 355,
-  "#": 556,
-  $: 556,
-  "%": 889,
-  "&": 667,
-  "'": 191,
-  "(": 333,
-  ")": 333,
-  "*": 389,
-  "+": 584,
-  ",": 278,
-  "-": 333,
-  ".": 278,
-  "/": 278,
-  ":": 278,
-  ";": 278,
-  "<": 584,
-  "=": 584,
-  ">": 584,
-  "?": 556,
-  "@": 1015,
-  "[": 278,
-  "\\": 278,
-  "]": 278,
-  "^": 469,
-  _: 556,
-  "`": 333,
-  "{": 334,
-  "|": 260,
-  "}": 334,
-  "~": 584
-};
-var NARROW = new Set(`iljftrI.,;:!|'"()[]`);
-var WIDE = new Set("mwMW@%&");
-function charWidthEm(ch) {
-  const cp = ch.codePointAt(0);
-  if (cp < 128) {
-    if (ASCII_W[ch] !== void 0) return ASCII_W[ch] / 1e3;
-    if (cp >= 48 && cp <= 57) return 0.556;
-    if (NARROW.has(ch)) return 0.24;
-    if (WIDE.has(ch)) return 0.85;
-    if (ch >= "A" && ch <= "Z") return 0.68;
-    return 0.53;
-  }
-  if (cp >= 65377 && cp <= 65439) return 0.5;
-  return 1;
-}
-function measureText(text2, fontSize = FONT_SIZE) {
-  let w = 0;
-  for (const ch of text2) w += charWidthEm(ch);
-  return w * fontSize;
-}
-var KINSOKU_HEAD = new Set(
-  "\u3001\u3002\uFF0C\uFF0E\uFF09\u300D\u300F\u3011\u3009\u300B\u3015\uFF5D\u201D\u2019!?\uFF01\uFF1F\u309D\u309E\u3005\u3041\u3043\u3045\u3047\u3049\u3063\u3083\u3085\u3087\u308E\u30A1\u30A3\u30A5\u30A7\u30A9\u30C3\u30E3\u30E5\u30E7\u30EE\u30FC\u30F5\u30F6\u30FB\u2026\u2025:;\uFF1A\uFF1B,.)]}\u301F"
-);
-var KINSOKU_TAIL = new Set("\uFF08\u300C\u300E\u3010\u3008\u300A\u3014\uFF5B\u201C\u2018([{\u301D");
-function isCjk(ch) {
-  const cp = ch.codePointAt(0);
-  return cp >= 12288 && cp <= 40959 || cp >= 63744 && cp <= 64255 || cp >= 65280 && cp <= 65519;
-}
-function canBreakBefore(chars, i) {
-  if (i <= 0 || i >= chars.length) return false;
-  const prev = chars[i - 1];
-  const next = chars[i];
-  if (KINSOKU_HEAD.has(next)) return false;
-  if (KINSOKU_TAIL.has(prev)) return false;
-  if (prev === " ") return true;
-  if (isCjk(prev) || isCjk(next)) return true;
-  return false;
-}
-function wrapText(text2, maxWidth, fontSize = FONT_SIZE) {
-  const chars = Array.from(text2);
-  if (chars.length === 0) return [];
-  const lines = [];
-  let lineStart = 0;
-  let lineW = 0;
-  let lastBreak = -1;
-  for (let i = 0; i < chars.length; i++) {
-    const w = charWidthEm(chars[i]) * fontSize;
-    if (canBreakBefore(chars, i)) lastBreak = i;
-    if (lineW + w > maxWidth && lineW > 0 && lastBreak > lineStart) {
-      lines.push(chars.slice(lineStart, lastBreak).join("").trimEnd());
-      lineStart = lastBreak;
-      lineW = 0;
-      for (let j = lineStart; j <= i; j++) lineW += charWidthEm(chars[j]) * fontSize;
-      lastBreak = -1;
-      continue;
-    }
-    lineW += w;
-  }
-  lines.push(chars.slice(lineStart).join("").trimEnd());
-  return lines.map((l) => l.replace(/^ +/, ""));
-}
-function quant(v) {
-  return Math.ceil(v / GRID) * GRID;
-}
-
-// src/measure.ts
-var TASK_MIN_W = 80;
-var TASK_MAX_TEXT_W = 96;
-var TASK_MIN_H = 56;
-var TASK_PAD_X = 14;
-var TASK_PAD_Y = 12;
-var GW_SIZE = 44;
-var EVENT_R = 16;
-var OUT_LABEL_FONT = 12;
-var OUT_LABEL_LINE_H = 16;
-var OUT_LABEL_MAX_W = 152;
-var OUT_LABEL_GAP = 6;
-var BOUNDARY_LABEL_CLEAR = 8;
-function boundaryExtent(n, orientation) {
-  const lines = n.label === "" ? [] : wrapText(n.label, OUT_LABEL_MAX_W, OUT_LABEL_FONT);
-  if (lines.length === 0) return { hang: EVENT_R + 4, reach: EVENT_R, shift: 0 };
-  const labelW = Math.max(0, ...lines.map((l) => measureText(l, OUT_LABEL_FONT)));
-  const labelH = lines.length * OUT_LABEL_LINE_H;
-  const along = orientation === "vertical" ? labelH : labelW;
-  const across = orientation === "vertical" ? labelW : labelH;
-  return {
-    hang: Math.max(EVENT_R + 4, BOUNDARY_LABEL_CLEAR + across),
-    reach: EVENT_R + OUT_LABEL_GAP + along,
-    shift: BOUNDARY_LABEL_CLEAR + across / 2
-  };
-}
-function measureNodes(nodes, labelCrossMinus = /* @__PURE__ */ new Set(), orientation = "horizontal") {
-  const hanging = /* @__PURE__ */ new Map();
-  for (const n of nodes) {
-    if (!isAttachedBoundary(n) || !n.attachedTo) continue;
-    const h = hanging.get(n.attachedTo) ?? { minus: 0, plus: 0, reach: 0 };
-    const ext = boundaryExtent(n, orientation);
-    if (n.boundarySide === "top") h.minus = Math.max(h.minus, ext.hang);
-    else h.plus = Math.max(h.plus, ext.hang);
-    h.reach = Math.max(h.reach, ext.reach);
-    hanging.set(n.attachedTo, h);
-  }
-  const cells2 = /* @__PURE__ */ new Map();
-  for (const n of nodes) {
-    const cell = measureNode(n, labelCrossMinus.has(n.id), orientation, hanging.get(n.id));
-    if (isAttachedBoundary(n)) {
-      cell.labelSide = orientation === "vertical" ? "bottom" : "right";
-      const { shift } = boundaryExtent(n, orientation);
-      cell.labelShift = n.boundarySide === "top" ? -shift : shift;
-    }
-    cells2.set(n.id, cell);
-  }
-  return cells2;
-}
-function measureNode(n, labelCrossMinus, orientation, hang) {
-  if (n.kind === "task") {
-    const lines2 = wrapText(n.label, TASK_MAX_TEXT_W, FONT_SIZE);
-    const textW = Math.max(0, ...lines2.map((l) => measureText(l, FONT_SIZE)));
-    const topPad = hasTopTaskIcon(n) ? 12 : 0;
-    const bottomPad = hasBottomActivityMarker(n) ? 14 : 0;
-    const shapeW = quant(Math.max(TASK_MIN_W, textW + TASK_PAD_X * 2));
-    const shapeH = quant(Math.max(TASK_MIN_H, lines2.length * LINE_H + TASK_PAD_Y * 2 + topPad + bottomPad));
-    let topExt = shapeH / 2;
-    let bottomExt = shapeH / 2;
-    let leftExt = shapeW / 2;
-    let rightExt = shapeW / 2;
-    if (hang) {
-      if (orientation === "vertical") {
-        rightExt += hang.plus;
-        leftExt += hang.minus;
-        bottomExt = Math.max(bottomExt, shapeH / 2 + hang.reach);
-      } else {
-        bottomExt += hang.plus;
-        topExt += hang.minus;
-        rightExt = Math.max(rightExt, shapeW / 2 + hang.reach);
-      }
-    }
-    return {
-      id: n.id,
-      shapeW,
-      shapeH,
-      topExt,
-      bottomExt,
-      leftExt,
-      rightExt,
-      labelLines: lines2,
-      labelW: textW,
-      labelH: lines2.length * LINE_H
-    };
-  }
-  const lines = n.label === "" ? [] : wrapText(n.label, OUT_LABEL_MAX_W, OUT_LABEL_FONT);
-  const labelW = Math.max(0, ...lines.map((l) => measureText(l, OUT_LABEL_FONT)));
-  const labelH = lines.length * OUT_LABEL_LINE_H;
-  if (n.kind === "store") {
-    const w = 44;
-    const h = 44;
-    return {
-      id: n.id,
-      shapeW: w,
-      shapeH: h,
-      topExt: h / 2,
-      bottomExt: h / 2 + (lines.length ? labelH + OUT_LABEL_GAP : 0),
-      leftExt: w / 2,
-      rightExt: Math.max(w / 2, 6 + labelW),
-      labelLines: lines,
-      labelW,
-      labelH
-    };
-  }
-  if (n.kind === "note") {
-    const noteLines = wrapText(n.label, 140, OUT_LABEL_FONT);
-    const w = Math.max(48, 10 + Math.max(0, ...noteLines.map((l) => measureText(l, OUT_LABEL_FONT))));
-    const h = Math.max(28, noteLines.length * OUT_LABEL_LINE_H + 8);
-    return {
-      id: n.id,
-      shapeW: quant(w),
-      shapeH: quant(h),
-      topExt: quant(h) / 2,
-      bottomExt: quant(h) / 2,
-      leftExt: quant(w) / 2,
-      rightExt: quant(w) / 2,
-      labelLines: noteLines,
-      labelW: w - 10,
-      labelH: noteLines.length * OUT_LABEL_LINE_H
-    };
-  }
-  if (n.kind === "group") {
-    const groupLines = wrapText(n.label, 140, OUT_LABEL_FONT);
-    const w = Math.max(72, 16 + Math.max(0, ...groupLines.map((l) => measureText(l, OUT_LABEL_FONT))));
-    const h = Math.max(40, groupLines.length * OUT_LABEL_LINE_H + 16);
-    return {
-      id: n.id,
-      shapeW: quant(w),
-      shapeH: quant(h),
-      topExt: quant(h) / 2,
-      bottomExt: quant(h) / 2,
-      leftExt: quant(w) / 2,
-      rightExt: quant(w) / 2,
-      labelLines: groupLines,
-      labelW: w - 16,
-      labelH: groupLines.length * OUT_LABEL_LINE_H
-    };
-  }
-  if (n.kind === "doc") {
-    const w = n.subtype === "message" ? 36 : 40;
-    const h = n.subtype === "message" ? 28 : 48;
-    const extraBottom = n.collection ? 8 : 0;
-    return {
-      id: n.id,
-      shapeW: w,
-      shapeH: h + extraBottom,
-      topExt: (h + extraBottom) / 2,
-      bottomExt: (h + extraBottom) / 2 + (lines.length ? labelH + OUT_LABEL_GAP : 0),
-      leftExt: w / 2,
-      rightExt: Math.max(w / 2, 6 + labelW),
-      labelLines: lines,
-      labelW,
-      labelH
-    };
-  }
-  if (isGatewayKind(n.kind)) {
-    const half = GW_SIZE / 2;
-    return {
-      id: n.id,
-      shapeW: GW_SIZE,
-      shapeH: GW_SIZE,
-      topExt: half + (lines.length ? labelH + OUT_LABEL_GAP : 0),
-      bottomExt: half,
-      leftExt: Math.max(half, 8 + labelW),
-      rightExt: half,
-      labelLines: lines,
-      labelW,
-      labelH
-    };
-  }
-  if (orientation === "vertical") {
-    const sideExt = lines.length ? labelW + OUT_LABEL_GAP : 0;
-    return {
-      id: n.id,
-      shapeW: EVENT_R * 2,
-      shapeH: EVENT_R * 2,
-      topExt: Math.max(EVENT_R, labelH / 2),
-      bottomExt: Math.max(EVENT_R, labelH / 2),
-      leftExt: EVENT_R + (labelCrossMinus ? sideExt : 0),
-      rightExt: EVENT_R + (labelCrossMinus ? 0 : sideExt),
-      labelLines: lines,
-      labelW,
-      labelH,
-      labelSide: labelCrossMinus ? "left" : "right"
-    };
-  }
-  const labelExt = lines.length ? labelH + OUT_LABEL_GAP : 0;
-  return {
-    id: n.id,
-    shapeW: EVENT_R * 2,
-    shapeH: EVENT_R * 2,
-    topExt: EVENT_R + (labelCrossMinus ? labelExt : 0),
-    bottomExt: EVENT_R + (labelCrossMinus ? 0 : labelExt),
-    leftExt: Math.max(EVENT_R, labelW / 2),
-    rightExt: Math.max(EVENT_R, labelW / 2),
-    labelLines: lines,
-    labelW,
-    labelH,
-    labelSide: labelCrossMinus ? "top" : "bottom"
-  };
-}
-
-// src/wire.ts
-function wire(g, rp, co, orientation = "horizontal", titleShift = 0) {
-  const vertical = orientation === "vertical";
-  const edgeById = new Map(g.edges.map((e) => [e.id, e]));
-  const nodeById = new Map(g.nodes.map((n) => [n.id, n]));
-  const siblingIndex = /* @__PURE__ */ new Map();
-  const siblingCount = /* @__PURE__ */ new Map();
-  for (const plan of rp.plans) {
-    const e = edgeById.get(plan.edgeId);
-    if (!e.label) continue;
-    const key2 = `${e.from}:${plan.fromSide}`;
-    siblingIndex.set(e.id, siblingCount.get(key2) ?? 0);
-    siblingCount.set(key2, (siblingCount.get(key2) ?? 0) + 1);
-  }
-  const out = [];
-  for (const plan of rp.plans) {
-    const e = edgeById.get(plan.edgeId);
-    const resolved = plan.points.map((sp) => resolve(sp, co, rp));
-    if (!e.fromPool && resolved.length > 1) {
-      resolved[0] = clipToShape(resolved[0], co.nodeGeom.get(e.from), plan.fromSide);
-    }
-    if (!e.toPool && resolved.length > 1) {
-      const last = resolved.length - 1;
-      resolved[last] = clipToShape(resolved[last], co.nodeGeom.get(e.to), plan.toSide);
-    }
-    const logical = simplify(resolved);
-    const pts = vertical ? logical.map((p) => ({ x: p.y, y: p.x + titleShift })) : logical;
-    out.push({
-      id: e.id,
-      kind: e.kind,
-      from: e.from,
-      to: e.to,
-      label: e.label,
-      fromPool: e.fromPool,
-      toPool: e.toPool,
-      points: pts,
-      labelPos: e.label ? labelPos(
-        pts,
-        e.label,
-        e.isReturn,
-        siblingIndex.get(e.id) ?? 0,
-        isGatewayKind(nodeById.get(e.from)?.kind ?? "task") && !e.onSpine,
-        vertical,
-        e.kind === "msg"
-      ) : void 0,
-      onSpine: e.onSpine,
-      isReturn: e.isReturn,
-      provisional: e.provisional,
-      mainHint: e.mainHint,
-      returnHint: e.returnHint,
-      isDefault: e.isDefault,
-      isConditional: e.isConditional,
-      assocKind: e.assocKind
-    });
-  }
-  return out;
-}
-function clipToShape(p, n, side) {
-  const dx = p.x - n.cx;
-  const dy = p.y - n.cy;
-  if (isEventKind(n.kind)) {
-    const rx = n.w / 2;
-    const ry = n.h / 2;
-    if (side === "left" || side === "right") {
-      const x = rx * Math.sqrt(Math.max(0, 1 - dy * dy / (ry * ry)));
-      return { x: n.cx + (side === "right" ? x : -x), y: p.y };
-    }
-    const y = ry * Math.sqrt(Math.max(0, 1 - dx * dx / (rx * rx)));
-    return { x: p.x, y: n.cy + (side === "bottom" ? y : -y) };
-  }
-  if (isGatewayKind(n.kind)) {
-    const hw = n.w / 2;
-    const hh = n.h / 2;
-    if (side === "left" || side === "right") {
-      const x = hw * Math.max(0, 1 - Math.abs(dy) / hh);
-      return { x: n.cx + (side === "right" ? x : -x), y: p.y };
-    }
-    const y = hh * Math.max(0, 1 - Math.abs(dx) / hw);
-    return { x: p.x, y: n.cy + (side === "bottom" ? y : -y) };
-  }
-  return p;
-}
-function resolve(sp, co, rp) {
-  const laneG = (id) => co.lanes.find((l) => l.id === id);
-  let x;
-  switch (sp.x.t) {
-    case "portX":
-      x = co.portPt(sp.x.id, sp.x.side).x;
-      break;
-    case "gutter":
-      x = co.gutterX(sp.x.g, sp.x.side, rp.gutterRunTrack.get(sp.x.run) ?? 0);
-      break;
-    case "nodeCX":
-      x = co.nodeGeom.get(sp.x.id).cx + (sp.x.offset ?? 0);
-      break;
-  }
-  let y;
-  switch (sp.y.t) {
-    case "portY":
-      y = co.portPt(sp.y.id, sp.y.side).y;
-      break;
-    case "nodeCY":
-      y = co.nodeGeom.get(sp.y.id).cy + (sp.y.offset ?? 0);
-      break;
-    case "portStubY": {
-      const py = co.portPt(sp.y.id, sp.y.side).y;
-      y = py + (sp.y.side === "bottom" ? sp.y.offset : -sp.y.offset);
-      break;
-    }
-    case "channel":
-      y = co.channelY(sp.y.lane, sp.y.row, rp.channelRunTrack.get(sp.y.run) ?? 0);
-      break;
-    case "poolChannel":
-      y = co.poolChannelY(sp.y.gap, rp.poolGapRunTrack.get(sp.y.run) ?? 0);
-      break;
-    case "rowMid":
-      y = co.rowMid.get(`${sp.y.lane}:${sp.y.row}`);
-      break;
-    case "laneEdge": {
-      const lg = laneG(sp.y.lane);
-      y = sp.y.edge === "top" ? lg.y : lg.y + lg.h;
-      break;
-    }
-  }
-  return { x, y };
-}
-function simplify(pts) {
-  const dedup = [];
-  for (const p of pts) {
-    const last = dedup[dedup.length - 1];
-    if (last && Math.abs(last.x - p.x) < 0.01 && Math.abs(last.y - p.y) < 0.01) continue;
-    dedup.push(p);
-  }
-  const out = [];
-  for (let i = 0; i < dedup.length; i++) {
-    const a = out[out.length - 1];
-    const b = dedup[i];
-    const c = dedup[i + 1];
-    if (a && c && (a.x === b.x && b.x === c.x || a.y === b.y && b.y === c.y)) continue;
-    out.push(b);
-  }
-  return out;
-}
-var HOP_MARGIN = 12;
-var CROSS_EPS = 4;
-function computeHops(edges) {
-  const hits = [];
-  for (let i = 0; i < edges.length; i++) {
-    for (let j = i + 1; j < edges.length; j++) {
-      const e1 = edges[i];
-      const e2 = edges[j];
-      for (let s1 = 0; s1 + 1 < e1.points.length; s1++) {
-        for (let s2 = 0; s2 + 1 < e2.points.length; s2++) {
-          const cross = segCross(e1.points[s1], e1.points[s1 + 1], e2.points[s2], e2.points[s2 + 1]);
-          if (!cross) continue;
-          const h1 = Math.abs(e1.points[s1].y - e1.points[s1 + 1].y) < 0.01;
-          hits.push({ e: e1, seg: s1, horizontal: h1, a: e1.points[s1], b: e1.points[s1 + 1], x: cross.x, y: cross.y });
-          hits.push({ e: e2, seg: s2, horizontal: !h1, a: e2.points[s2], b: e2.points[s2 + 1], x: cross.x, y: cross.y });
-        }
-      }
-    }
-  }
-  const byPoint = /* @__PURE__ */ new Map();
-  for (const hit of hits) {
-    const key2 = `${hit.x},${hit.y}`;
-    const list = byPoint.get(key2) ?? [];
-    list.push(hit);
-    byPoint.set(key2, list);
-  }
-  for (const group2 of byPoint.values()) {
-    const x = group2[0].x;
-    const y = group2[0].y;
-    const bundles = /* @__PURE__ */ new Map();
-    for (const hit of group2) {
-      const bkey = `${hit.horizontal ? "h" : "v"}:${hit.horizontal ? hit.a.y : hit.a.x}`;
-      const list = bundles.get(bkey) ?? [];
-      if (!list.some((h) => h.e === hit.e && h.seg === hit.seg)) list.push(hit);
-      bundles.set(bkey, list);
-    }
-    const all = [...bundles.values()];
-    const hasSpine = (b) => b.some((h) => h.e.onSpine);
-    const canHop = (b) => b.some((h) => !h.e.onSpine && hopEndClear(h, x, y));
-    let hoppers;
-    if (all.some(hasSpine)) hoppers = all.filter((b) => !hasSpine(b));
-    else {
-      const horiz = all.filter((b) => b[0].horizontal);
-      hoppers = horiz.length > 0 ? horiz : all;
-    }
-    if (!hoppers.some(canHop)) {
-      const other = all.filter((b) => !hoppers.includes(b));
-      if (other.some(canHop)) hoppers = other;
-      else continue;
-    }
-    const seen = /* @__PURE__ */ new Set();
-    for (const bundle of hoppers) {
-      for (const hit of bundle) {
-        if (hit.e.onSpine || !hopEndClear(hit, x, y)) continue;
-        const id = `${hit.e.id}:${hit.seg}:${x}:${y}`;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        (hit.e.hops ??= []).push({ seg: hit.seg, x, y });
-      }
-    }
-  }
-}
-function hopEndClear(hit, x, y) {
-  const dist = hit.horizontal ? Math.min(Math.abs(x - hit.a.x), Math.abs(x - hit.b.x)) : Math.min(Math.abs(y - hit.a.y), Math.abs(y - hit.b.y));
-  return dist >= HOP_MARGIN;
-}
-function segCross(a1, a2, b1, b2) {
-  const aH = Math.abs(a1.y - a2.y) < 0.01;
-  const bH = Math.abs(b1.y - b2.y) < 0.01;
-  if (aH === bH) return null;
-  const [h1, h2, v1, v2] = aH ? [a1, a2, b1, b2] : [b1, b2, a1, a2];
-  const x = v1.x;
-  const y = h1.y;
-  const [hx0, hx1] = h1.x < h2.x ? [h1.x, h2.x] : [h2.x, h1.x];
-  const [vy0, vy1] = v1.y < v2.y ? [v1.y, v2.y] : [v2.y, v1.y];
-  if (x < hx0 + CROSS_EPS || x > hx1 - CROSS_EPS) return null;
-  if (y < vy0 + CROSS_EPS || y > vy1 - CROSS_EPS) return null;
-  return { x, y };
-}
-function labelPos(pts, label, isReturn, sibling, preferBranchSeg, vertical = false, sourceFirst = false) {
-  const w = measureText(label, EDGE_FONT_SIZE);
-  const a = pts[0];
-  const b = pts[1] ?? a;
-  const stack = (base) => sibling === 0 ? base : { x: base.x, y: base.y + (EDGE_FONT_SIZE + 11) + (sibling - 1) * (EDGE_FONT_SIZE + 5) };
-  const isV = (p, q) => Math.abs(p.x - q.x) < 0.01;
-  const isH = (p, q) => Math.abs(p.y - q.y) < 0.01;
-  if (vertical) {
-    if (!isReturn && isV(a, b) && Math.abs(b.y - a.y) >= 24) {
-      return stack({ x: a.x + 8, y: a.y + (b.y > a.y ? 10 : -10 - EDGE_FONT_SIZE) });
-    }
-    if (!isReturn && preferBranchSeg) {
-      for (let i = 0; i + 1 < pts.length; i++) {
-        const p = pts[i];
-        const q = pts[i + 1];
-        if (isH(p, q) && Math.abs(q.x - p.x) >= 16) {
-          const x = q.x > p.x ? p.x + 6 : p.x - 6 - w;
-          return { x, y: p.y - 6 - EDGE_FONT_SIZE };
-        }
-      }
-    }
-    if (!isReturn && sourceFirst && isH(a, b) && Math.abs(b.x - a.x) >= w + 12) {
-      const x = b.x > a.x ? a.x + 6 : a.x - 6 - w;
-      return stack({ x, y: a.y - 6 - EDGE_FONT_SIZE });
-    }
-    const minDy = isReturn ? 36 : 24;
-    for (let i = 0; i + 1 < pts.length; i++) {
-      const p = pts[i];
-      const q = pts[i + 1];
-      if (isV(p, q) && Math.abs(q.y - p.y) >= minDy) {
-        return stack({ x: p.x + 8, y: p.y + (q.y > p.y ? 6 : -6 - EDGE_FONT_SIZE) });
-      }
-    }
-    for (let i = 0; i + 1 < pts.length; i++) {
-      const p = pts[i];
-      const q = pts[i + 1];
-      if (isH(p, q) && Math.abs(q.x - p.x) >= 16) {
-        const x = q.x > p.x ? p.x + 6 : p.x - 6 - w;
-        return stack({ x, y: p.y - 6 - EDGE_FONT_SIZE });
-      }
-    }
-    return stack({ x: a.x + 6, y: Math.min(a.y, b.y) - 6 - EDGE_FONT_SIZE });
-  }
-  if (!isReturn && isV(a, b) && Math.abs(b.y - a.y) >= 24) {
-    return stack({ x: a.x + 8, y: a.y + (b.y > a.y ? 10 : -10 - EDGE_FONT_SIZE) });
-  }
-  if (!isReturn && preferBranchSeg) {
-    for (let i = 0; i + 1 < pts.length; i++) {
-      const p = pts[i];
-      const q = pts[i + 1];
-      if (isV(p, q) && Math.abs(q.y - p.y) >= 16) {
-        return { x: p.x + 8, y: p.y + Math.sign(q.y - p.y) * 10 - EDGE_FONT_SIZE / 2 };
-      }
-    }
-  }
-  const minDx = isReturn ? 36 : 16;
-  for (let i = 0; i + 1 < pts.length; i++) {
-    const p = pts[i];
-    const q = pts[i + 1];
-    if (isH(p, q) && Math.abs(q.x - p.x) >= minDx) {
-      const x = q.x > p.x ? p.x + 6 : p.x - 6 - w;
-      return stack({ x, y: p.y - 6 - EDGE_FONT_SIZE });
-    }
-  }
-  return stack({ x: Math.min(a.x, b.x) + 6, y: a.y - 6 - EDGE_FONT_SIZE });
-}
-
-// src/route-intersections.ts
-function rawHits(edges) {
-  const hits = [];
-  const seen = /* @__PURE__ */ new Set();
-  for (let i = 0; i < edges.length; i++) {
-    for (let j = i + 1; j < edges.length; j++) {
-      const e1 = edges[i];
-      const e2 = edges[j];
-      for (let s1 = 0; s1 + 1 < e1.points.length; s1++) {
-        for (let s2 = 0; s2 + 1 < e2.points.length; s2++) {
-          const cross = segCross(
-            e1.points[s1],
-            e1.points[s1 + 1],
-            e2.points[s2],
-            e2.points[s2 + 1]
-          );
-          if (!cross) continue;
-          const [a, b] = e1.id < e2.id ? [e1.id, e2.id] : [e2.id, e1.id];
-          const key2 = `${a}|${b}|${cross.x}|${cross.y}`;
-          if (seen.has(key2)) continue;
-          seen.add(key2);
-          hits.push({ a, b, x: cross.x, y: cross.y, spine: e1.onSpine || e2.onSpine });
-        }
-      }
-    }
-  }
-  return hits;
 }
 
 // src/place.ts
@@ -2405,7 +3400,8 @@ function keepDocsOffForeignSpine({ g, col, docIds }) {
     if (g.edges.some((e) => e.kind === "assoc" && e.from === n.id)) continue;
     if ([...writers].some(communicates)) continue;
     const here = col.get(n.id);
-    if (!foreignSpine(n.lane, here, writers)) continue;
+    const crowded = g.nodes.filter((m) => m.lane === n.lane && nodeCol(m.id) === here && !isDocLike(m.kind));
+    if (!foreignSpine(n.lane, here, writers) && (writers.size !== 1 || crowded.length < 2)) continue;
     const home = Math.max(...[...writers].map((id) => col.get(id) ?? 0));
     if (home !== here) col.set(n.id, home);
   }
@@ -2429,7 +3425,7 @@ function alignMessageTiming(ctx) {
   if (messages.length === 0) return;
   const fwd = g.edges.filter((e) => isLayeringEdge(e, docIds) && !isAttachedBoundary(nodeById.get(e.to)));
   const limit = g.nodes.length + g.edges.length + 2;
-  const anchor = (id) => {
+  const anchor2 = (id) => {
     const n = nodeById.get(id);
     return n && isAttachedBoundary(n) && n.attachedTo ? n.attachedTo : id;
   };
@@ -2444,8 +3440,8 @@ function alignMessageTiming(ctx) {
         }
       }
       for (const e of active2) {
-        const to = anchor(e.to);
-        const need = col.get(anchor(e.from)) ?? 0;
+        const to = anchor2(e.to);
+        const need = col.get(anchor2(e.from)) ?? 0;
         if ((col.get(to) ?? 0) < need) {
           col.set(to, need);
           changed = true;
@@ -2479,9 +3475,9 @@ function alignMessageTiming(ctx) {
       for (const [id, c] of snapshot) col.set(id, c);
     }
   }
-  separateStackedCorridors(ctx, active, floors, relax, anchor);
+  separateStackedCorridors(ctx, active, floors, relax, anchor2);
 }
-function separateStackedCorridors({ col, nodeById, pools }, active, floors, relax, anchor) {
+function separateStackedCorridors({ col, nodeById, pools }, active, floors, relax, anchor2) {
   const poolIdx = (id) => pools.indexOfNode(id);
   const spine = (id) => nodeById.get(id)?.onSpine === true;
   const sameNodes = (a, b) => a.from === b.from && a.to === b.to || a.from === b.to && a.to === b.from;
@@ -2504,7 +3500,7 @@ function separateStackedCorridors({ col, nodeById, pools }, active, floors, rela
       tried.add(`${first.id}|${m.id}`);
       const loser = spine(m.from) && !spine(first.from) ? first : m;
       const snapshot = new Map(col);
-      const mover = anchor(loser.from);
+      const mover = anchor2(loser.from);
       floors.set(mover, c + 1);
       if (!relax(active)) {
         floors.delete(mover);
@@ -2742,6 +3738,47 @@ function* localPlacementCandidates(g, p, geometry) {
   let count = 0;
   for (const hit of hits) {
     const a = edges.get(hit.a), b = edges.get(hit.b);
+    if (a.from !== b.from || [a, b].some((e) => e.kind !== "seq" || e.isReturn)) continue;
+    const gate = nodes.get(a.from);
+    if (gate.kind !== "xor" || swappedLanes.has(gate.lane)) continue;
+    const targets = [nodes.get(a.to), nodes.get(b.to)].filter((n) => n.lane === gate.lane);
+    const task = targets[0];
+    if (targets.length !== 1 || task?.kind !== "task" || g.nodes.some((n) => n.attachedTo === task.id)) continue;
+    const dest = p.row.get(gate.id), col = p.col.get(task.id);
+    const intervals = p.reserved.get(gate.lane);
+    const run = intervals.find((t) => t.row === p.row.get(task.id) && t.c0 === col && t.c1 === col);
+    if (!run || col !== p.col.get(gate.id) + 1 || intervals.some((t) => t.row === dest && t.c0 <= col && t.c1 >= col)) continue;
+    const row = new Map(p.row), reserved = new Map(p.reserved), laneRows = new Map(p.laneRows);
+    row.set(task.id, dest);
+    const updated = intervals.map((t) => t === run ? { ...t, row: dest } : t);
+    reserved.set(gate.lane, updated);
+    laneRows.set(gate.lane, Math.max(...updated.map((t) => t.row)) + 1);
+    swappedLanes.add(gate.lane);
+    yield { ...p, row, reserved, laneRows };
+    if (++count >= 2) return;
+  }
+  if (geometry.orientation === "horizontal") {
+    for (const hit of hits) {
+      const pair = [edges.get(hit.a), edges.get(hit.b)];
+      if (pair.some((e) => e.kind !== "seq" || e.isReturn)) continue;
+      const run = pair.find((e) => e.points.length === 2 && e.points[0].y === e.points[1].y);
+      const branch = pair.find((e) => e !== run);
+      if (!run || !branch) continue;
+      const gate = nodes.get(branch.from);
+      if (gate.kind !== "xor" || swappedLanes.has(gate.lane) || [run.from, run.to, branch.to].some((id) => nodes.get(id)?.lane !== gate.lane)) continue;
+      const start = p.row.get(gate.id), middle = p.row.get(run.from), end = p.row.get(branch.to);
+      if (!middle || !end || (middle - start) * (middle - end) >= 0 || Math.abs(middle - end) !== 1) continue;
+      const swap = (r) => r === middle ? end : r === end ? middle : r;
+      const row = new Map(p.row), reserved = new Map(p.reserved);
+      for (const n of g.nodes) if (n.lane === gate.lane) row.set(n.id, swap(row.get(n.id)));
+      reserved.set(gate.lane, reserved.get(gate.lane).map((t) => ({ ...t, row: swap(t.row) })));
+      swappedLanes.add(gate.lane);
+      yield { ...p, row, reserved };
+      if (++count >= 2) return;
+    }
+  }
+  for (const hit of hits) {
+    const a = edges.get(hit.a), b = edges.get(hit.b);
     const u = nodes.get(a.from), v = nodes.get(b.from);
     if (a.kind !== "seq" || b.kind !== "seq" || !u || !v || u.lane !== v.lane || u.id === v.id || swappedLanes.has(u.lane)) continue;
     const parents = new Set(g.edges.filter((e) => e.kind === "seq" && e.to === u.id).map((e) => e.from));
@@ -2772,6 +3809,69 @@ function* localPlacementCandidates(g, p, geometry) {
     yield { ...p, row };
     if (++count >= 2) return;
   }
+}
+function faceMessagePartners(g, p, geometry) {
+  if (!g.edges.some((e) => e.kind === "msg")) return;
+  const lanes = /* @__PURE__ */ new Set();
+  const nodes = new Map(g.nodes.map((n) => [n.id, n]));
+  const edges = new Map(geometry.edges.map((e) => [e.id, e]));
+  for (const hit of rawHits(geometry.edges)) {
+    const pair = [edges.get(hit.a), edges.get(hit.b)];
+    const seq = pair.find((e) => e.kind === "seq");
+    const msg = pair.find((e) => e.kind === "msg");
+    if (!seq || !msg || seq.isReturn || seq.points.length !== 2) continue;
+    if (nodes.get(seq.from)?.kind !== "xor" || nodes.get(seq.to)?.kind !== "xor") continue;
+    const lane = nodes.get(seq.from).lane;
+    if (nodes.get(seq.to).lane !== lane || p.laneRows.get(lane) !== 2) continue;
+    if (!msg.fromPool && nodes.get(msg.from)?.lane === lane || !msg.toPool && nodes.get(msg.to)?.lane === lane) lanes.add(lane);
+  }
+  if (!lanes.size) return;
+  const row = new Map(p.row), reserved = new Map(p.reserved);
+  for (const node of g.nodes) if (lanes.has(node.lane)) row.set(node.id, 1 - row.get(node.id));
+  for (const lane of lanes) reserved.set(lane, reserved.get(lane).map((r) => ({ ...r, row: 1 - r.row })));
+  return { ...p, row, reserved };
+}
+function centerBranchRuns(g, p) {
+  const row = new Map(p.row);
+  const reserved = new Map(p.reserved);
+  const nodes = new Map(g.nodes.map((n) => [n.id, n]));
+  let changed = false;
+  for (const gate of g.nodes) {
+    if (gate.kind !== "xor" && gate.kind !== "and") continue;
+    const outs = g.edges.filter((e) => e.kind === "seq" && e.from === gate.id);
+    if (outs.length !== 3 || outs.some((e) => e.isReturn || e.mainHint || e.label || nodes.get(e.to)?.lane !== gate.lane)) continue;
+    const tracks = outs.map((e) => row.get(e.to)).sort((a, b) => a - b);
+    if (new Set(tracks).size !== 3) continue;
+    const middle = tracks[1], from = row.get(gate.id);
+    if (middle === from) continue;
+    const intervals = reserved.get(gate.lane);
+    const run = intervals.find((r) => r.row === from && r.c1 === p.col.get(gate.id));
+    if (!run || intervals.some((r) => r.row === middle && r.c0 <= run.c1 && r.c1 >= run.c0)) continue;
+    const members = g.nodes.filter((n) => n.lane === gate.lane && row.get(n.id) === from && p.col.get(n.id) >= run.c0 && p.col.get(n.id) <= run.c1);
+    if (members.some((n) => n.attachedTo)) continue;
+    for (const n of members) row.set(n.id, middle);
+    let updated = intervals.map((r) => r === run ? { ...r, row: middle } : r);
+    const high = tracks[0];
+    const early = intervals.find((r) => r.row === high - 1 && r.c1 < run.c1);
+    if (early && !updated.some((r) => r.row === high && r.c0 <= early.c1)) {
+      for (const n of g.nodes) {
+        if (n.lane === gate.lane && row.get(n.id) === early.row && p.col.get(n.id) >= early.c0 && p.col.get(n.id) <= early.c1) row.set(n.id, high);
+      }
+      updated = updated.map((r) => r === early ? { ...r, row: high } : r);
+    }
+    reserved.set(gate.lane, updated);
+    changed = true;
+  }
+  if (!changed) return;
+  const laneRows = new Map(p.laneRows);
+  for (const [lane, intervals] of reserved) {
+    if (intervals === p.reserved.get(lane)) continue;
+    const used = [...new Set(intervals.map((r) => r.row))].sort((a, b) => a - b);
+    for (const n of g.nodes) if (n.lane === lane) row.set(n.id, used.indexOf(row.get(n.id)));
+    reserved.set(lane, intervals.map((r) => ({ ...r, row: used.indexOf(r.row) })));
+    laneRows.set(lane, used.length);
+  }
+  return { ...p, row, reserved, laneRows };
 }
 
 // src/route/context.ts
@@ -4035,6 +5135,7 @@ function channelApproach({ ctx, e, u, v, gU, gV }) {
   };
 }
 var FORWARD_PATTERNS = [
+  alignedHandoff,
   assocDropStraight,
   assocSameColumnSide,
   assocRiseStraight,
@@ -4189,14 +5290,27 @@ function planRowThenColumn(ctx, e, u, v, gU, gV) {
     ]
   };
 }
+function alignedHandoff({ ctx, e, u, v, gU, gV }) {
+  if (e.kind !== "seq" || u.lane === v.lane || u.col !== v.col || !reserveColRun(ctx, u.col, gU, gV, e)) return void 0;
+  markExclusiveColRun(ctx, u.col);
+  const fromSide = gU < gV ? "bottom" : "top";
+  const toSide = gU < gV ? "top" : "bottom";
+  return {
+    edgeId: e.id,
+    fromSide,
+    toSide,
+    pattern: gU < gV ? "drop" : "rise",
+    points: verticalLine(e.from, fromSide, e.to, toSide)
+  };
+}
 
 // src/route/patterns-return.ts
-function planReturn(ctx, e) {
+function planReturn(ctx, e, preferTarget = false) {
   const u = cellOf(ctx, e.from);
   const v = cellOf(ctx, e.to);
   const gU = ctx.globalRow.get(rowKey(u.lane, u.row));
   const gV = ctx.globalRow.get(rowKey(v.lane, v.row));
-  if (ctx.optimizeReadability) {
+  if (ctx.optimizeReadability && !preferTarget) {
     const outerRow = gV < gU ? u.row + 1 : gV > gU ? u.row : u.row + 1;
     const outer = ctx.globalChannel.get(rowKey(u.lane, outerRow));
     const targetSide = outer !== void 0 && outer < gV ? "top" : "bottom";
@@ -4643,7 +5757,7 @@ function route(g, p, optimizeReadability = false, options) {
   const ctx = buildContext(g, p, optimizeReadability, options);
   const plans = [];
   for (const e of g.edges.slice().sort((a, b) => a.declIndex - b.declIndex)) {
-    const plan = e.fromPool || e.toPool ? planPoolMsg(ctx, e) : e.isReturn ? planReturn(ctx, e) : planForward(ctx, e);
+    const plan = e.fromPool || e.toPool ? planPoolMsg(ctx, e) : e.isReturn ? planReturn(ctx, e, options?.targetReturn === e.id) : planForward(ctx, e);
     plans.push(plan);
     ctx.planned.set(e.id, plan);
   }
@@ -4695,7 +5809,7 @@ function transposeCells(cells2) {
   return out;
 }
 var VERT_GUTTER_LABEL_NEED = 32;
-function computeCoords(g, p, cells2, rp, includeTitle = true) {
+function computeCoords(g, p, cells2, rp, includeTitle = true, compact = false) {
   const maxCol = p.maxCol;
   const leftW = [];
   const rightW = [];
@@ -4724,7 +5838,8 @@ function computeCoords(g, p, cells2, rp, includeTitle = true) {
     const t = rp.gutterTracks.get(gi) ?? { exit: 0, entry: 0 };
     const total = t.exit + t.entry;
     const label = rp.gutterLabelNeed.get(gi) ?? 0;
-    const w = quant(Math.max(GUTTER_BASE, total * TRACK_PITCH + 2 * GUTTER_PAD, label + GRID));
+    const plain = compact && !total && !label && gi > 0 && gi <= maxCol;
+    const w = plain ? 3 * GRID : quant(Math.max(GUTTER_BASE, total * TRACK_PITCH + 2 * GUTTER_PAD, label + GRID));
     gutterLeft.push(x);
     gutterExit.push(t.exit);
     gutterTotal.push(total);
@@ -4917,363 +6032,6 @@ function overlayBoundaryEvents(g, nodeGeom) {
   }
 }
 
-// src/node-labels.ts
-function externalNodeLabel(n) {
-  if (["task", "note", "group"].includes(n.kind) || n.labelLines.length === 0) return void 0;
-  const w = Math.max(...n.labelLines.map((line) => measureText(line, OUT_LABEL_FONT)));
-  const h = n.labelLines.length * OUT_LABEL_LINE_H;
-  let x, y, anchor;
-  if (n.kind === "xor" || n.kind === "and") {
-    x = n.cx - 8;
-    y = n.y - 6 - h;
-    anchor = "end";
-  } else if (n.kind === "doc" || n.kind === "store") {
-    x = n.cx + 6;
-    y = n.y + n.h + 4;
-    anchor = "start";
-  } else if (n.labelSide === "left" || n.labelSide === "right") {
-    x = n.labelSide === "left" ? n.x - 6 : n.x + n.w + 6;
-    y = n.cy + (n.labelShift ?? 0) - h / 2;
-    anchor = n.labelSide === "left" ? "end" : "start";
-  } else {
-    x = n.cx;
-    y = n.labelSide === "top" ? n.y - 6 - h : n.y + n.h + 6;
-    anchor = "middle";
-  }
-  return { x, anchor, box: { x: x - (anchor === "end" ? w : anchor === "middle" ? w / 2 : 0), y, w, h } };
-}
-function nodeObstacles(n) {
-  const label = externalNodeLabel(n);
-  return [{ x: n.x, y: n.y, w: n.w, h: n.h }, ...label ? [label.box] : []];
-}
-function segmentLabelHit(a, b, box) {
-  const loX = Math.max(Math.min(a.x, b.x), box.x), hiX = Math.min(Math.max(a.x, b.x), box.x + box.w);
-  const loY = Math.max(Math.min(a.y, b.y), box.y), hiY = Math.min(Math.max(a.y, b.y), box.y + box.h);
-  if (a.y === b.y && a.y > box.y && a.y < box.y + box.h && hiX > loX) return { x: (loX + hiX) / 2, y: a.y };
-  if (a.x === b.x && a.x > box.x && a.x < box.x + box.w && hiY > loY) return { x: a.x, y: (loY + hiY) / 2 };
-  return void 0;
-}
-function inspectNodeLabelRoutes(g) {
-  const labels = g.nodes.flatMap((n) => {
-    const label = externalNodeLabel(n);
-    return label ? [{ id: n.id, box: label.box }] : [];
-  });
-  const hits = [];
-  for (const edge of g.edges) for (const label of labels) {
-    for (let i = 0; i + 1 < edge.points.length; i++) {
-      const point = segmentLabelHit(edge.points[i], edge.points[i + 1], label.box);
-      if (point) {
-        hits.push({ edgeId: edge.id, nodeId: label.id, segment: i, point });
-        break;
-      }
-    }
-  }
-  return hits;
-}
-
-// src/edge-labels.ts
-var LABEL_H = EDGE_FONT_SIZE + 4;
-var EDGE_CLEARANCE = 1;
-var AMBIG_GAP = 8;
-var START_ALONG_BAND = 80;
-function currentLabelScore([outside, node, label, sequence, other], ambiguity2, ownHits, farBand) {
-  return [outside, node, label, ambiguity2, sequence, other, ownHits, farBand, 0, 0, 0, 0, 0];
-}
-function edgeLabelBox(e) {
-  if (!e.label || !e.labelPos) return void 0;
-  return {
-    x: e.labelPos.x,
-    y: e.labelPos.y,
-    w: measureText(e.label, EDGE_FONT_SIZE),
-    h: LABEL_H
-  };
-}
-function placeEdgeLabels(geometry) {
-  const obstacles = geometry.nodes.flatMap(nodeObstacles);
-  const placed = [];
-  const rank = (e) => e.kind === "seq" ? 0 : e.kind === "assoc" ? 1 : 2;
-  const labels = geometry.edges.filter((e) => e.label && e.labelPos).map((e, index) => ({ e, index })).sort((a, b) => rank(a.e) - rank(b.e) || a.index - b.index);
-  let moved = 0;
-  let kept = 0;
-  let fallback = 0;
-  for (const { e } of labels) {
-    const current = edgeLabelBox(e);
-    const curExternal = externalHits(geometry, e, current, obstacles, placed);
-    const curAmb = ambiguity(geometry, e, current);
-    if (curExternal.every((n) => n === 0) && curAmb === 0 && startDist(e, current) <= 160) {
-      placed.push(current);
-      kept++;
-      continue;
-    }
-    const selectBest = (cands) => {
-      let best2;
-      for (const candidate of cands) {
-        const box = { x: candidate.pos.x, y: candidate.pos.y, w: current.w, h: LABEL_H };
-        const [outside, node, labelHit, sequence, other] = externalHits(geometry, e, box, obstacles, placed);
-        let ownHits = 0;
-        for (let i = 0; i + 1 < e.points.length; i++) {
-          if (i === candidate.segment) continue;
-          if (intersects(box, segmentBox(e.points[i], e.points[i + 1]), EDGE_CLEARANCE)) ownHits++;
-        }
-        const far = startDist(e, box);
-        const score2 = [
-          outside,
-          node,
-          labelHit,
-          ambiguity(geometry, e, box),
-          sequence,
-          other,
-          ownHits,
-          Math.floor(far / START_ALONG_BAND),
-          Math.floor(candidate.along / START_ALONG_BAND),
-          candidate.segment,
-          candidate.overflow,
-          candidate.offsetRank,
-          candidate.order
-        ];
-        if (!best2 || compareScore(score2, best2.score) < 0) best2 = { score: score2, pos: candidate.pos };
-      }
-      return best2;
-    };
-    let best = selectBest(labelCandidates(e, current.w, geometry));
-    if (best && (best.score.slice(0, 7).some((n) => n > 0) || (best.score[10] ?? 0) > 0)) {
-      const wide = selectBest(labelCandidates(e, current.w, geometry, true));
-      if (wide && compareScore(wide.score, best.score) < 0) best = wide;
-    }
-    let curOwnHits = 0;
-    for (let i = 0; i + 1 < e.points.length; i++) {
-      if (intersects(current, segmentBox(e.points[i], e.points[i + 1]), EDGE_CLEARANCE)) curOwnHits++;
-    }
-    const currentScore = currentLabelScore(
-      curExternal,
-      curAmb,
-      curOwnHits,
-      Math.floor(startDist(e, current) / START_ALONG_BAND)
-    );
-    if (best && compareScore(best.score, currentScore) < 0) {
-      e.labelPos = best.pos;
-      placed.push(edgeLabelBox(e));
-      moved++;
-    } else {
-      placed.push(current);
-      fallback++;
-    }
-  }
-  return { moved, kept, fallback, ...inspectEdgeLabels(geometry) };
-}
-function inspectEdgeLabels(geometry) {
-  const obstacles = geometry.nodes.flatMap((n) => nodeObstacles(n).map((box) => ({ id: n.id, box })));
-  const labels = geometry.edges.flatMap((e) => {
-    const box = edgeLabelBox(e);
-    return box ? [{ e, box }] : [];
-  });
-  let nodeHits = 0;
-  let edgeHits = 0;
-  let labelHits = 0;
-  let stolen = 0;
-  let ambiguous = 0;
-  const details = [];
-  for (let li = 0; li < labels.length; li++) {
-    const current = labels[li];
-    for (const obstacle of obstacles) {
-      if (!intersects(current.box, obstacle.box)) continue;
-      nodeHits++;
-      details.push(`${current.e.id}:node:${obstacle.id}`);
-    }
-    for (const other2 of geometry.edges) {
-      if (other2.id === current.e.id) continue;
-      if (!edgeIntersectsBox(other2, current.box)) continue;
-      edgeHits++;
-      details.push(`${current.e.id}:edge:${other2.id}`);
-    }
-    for (let mi = li + 1; mi < labels.length; mi++) {
-      const other2 = labels[mi];
-      if (!intersects(current.box, other2.box)) continue;
-      labelHits++;
-      details.push(`${current.e.id}:label:${other2.e.id}`);
-    }
-    const own = ownDist(current.e, current.box);
-    const other = otherDist(geometry, current.e, current.box);
-    if (other < own) stolen++;
-    if (other < own + AMBIG_GAP) ambiguous++;
-  }
-  return { nodeHits, edgeHits, labelHits, stolen, ambiguous, details };
-}
-function prefixLength(pts, seg) {
-  let n = 0;
-  for (let i = 0; i < seg; i++) {
-    const a = pts[i], b = pts[i + 1];
-    n += Math.abs(b.x - a.x) + Math.abs(b.y - a.y);
-  }
-  return n;
-}
-function alongAnchors(p, q, pad, box, minOff) {
-  const len = Math.abs(q - p);
-  const dir = q >= p ? 1 : -1;
-  const at = (off) => dir > 0 ? p + off : p - off - box;
-  const out = [];
-  for (let off = minOff; off <= 96 && off < len; off += 8) out.push(at(off));
-  if (len >= 120) out.push(at(0.15 * len), at(0.3 * len));
-  out.push((p + q) / 2 - box / 2);
-  out.push(dir > 0 ? q - pad - box : q + pad);
-  const seen = /* @__PURE__ */ new Set();
-  return out.filter((v) => {
-    const k = Math.round(v * 2);
-    if (seen.has(k)) return false;
-    seen.add(k);
-    return true;
-  });
-}
-function labelCandidates(e, width, geometry, full = false) {
-  const candidates = [];
-  const source = geometry.nodes.find((n) => n.id === e.from);
-  const restrictGatewayBranch = !e.isReturn && e.kind === "seq" && !e.onSpine && (source?.kind === "xor" || source?.kind === "and");
-  let order = 0;
-  const hOffsets = [[6, 0], [2, 1], [20, 2], [34, 3]];
-  const vOffsets = [[8, 0], [2, 1], [22, 2], [36, 3]];
-  for (let i = 0; i + 1 < e.points.length; i++) {
-    if (restrictGatewayBranch && !full && i > 3) break;
-    const a = e.points[i];
-    const b = e.points[i + 1];
-    const spans = full ? [{ p: a, q: b }] : uniqueSubsegments(e, i, geometry.edges);
-    const base = prefixLength(e.points, i);
-    for (const { p, q } of spans) {
-      const horizontal = Math.abs(p.y - q.y) < 0.01;
-      if (horizontal) {
-        const lo = Math.min(p.x, q.x);
-        const hi = Math.max(p.x, q.x);
-        const anchors = alongAnchors(p.x, q.x, 6, width, 6);
-        for (const [offset, offsetRank] of hOffsets) {
-          for (const x of anchors) {
-            const overflow = Math.max(0, lo - x) + Math.max(0, x + width - hi);
-            const along = base + Math.abs(x + width / 2 - a.x);
-            candidates.push({ pos: { x, y: p.y - offset - LABEL_H }, segment: i, overflow, offsetRank, order: order++, along });
-            candidates.push({ pos: { x, y: p.y + offset }, segment: i, overflow, offsetRank, order: order++, along });
-          }
-        }
-      } else {
-        const lo = Math.min(p.y, q.y);
-        const hi = Math.max(p.y, q.y);
-        const anchors = alongAnchors(p.y, q.y, 10, LABEL_H, 10);
-        for (const [offset, offsetRank] of vOffsets) {
-          for (const y of anchors) {
-            const overflow = Math.max(0, lo - y) + Math.max(0, y + LABEL_H - hi);
-            const along = base + Math.abs(y + LABEL_H / 2 - a.y);
-            candidates.push({ pos: { x: p.x + offset, y }, segment: i, overflow, offsetRank, order: order++, along });
-            candidates.push({ pos: { x: p.x - offset - width, y }, segment: i, overflow, offsetRank, order: order++, along });
-          }
-        }
-      }
-    }
-  }
-  return candidates;
-}
-function externalHits(geometry, e, box, obstacles, placed) {
-  const outside = box.x < 0 || box.y < 0 || box.x + box.w > geometry.width || box.y + box.h > geometry.height ? 1 : 0;
-  const node = obstacles.reduce((n, obstacle) => n + Number(intersects(box, obstacle)), 0);
-  const label = placed.reduce((n, other2) => n + Number(intersects(box, other2)), 0);
-  let sequence = 0;
-  let other = 0;
-  for (const edge of geometry.edges) {
-    if (edge.id === e.id || !edgeIntersectsBox(edge, box)) continue;
-    if (edge.kind === "seq") sequence++;
-    else other++;
-  }
-  return [outside, node, label, sequence, other];
-}
-function ambiguity(geometry, e, box) {
-  return otherDist(geometry, e, box) < ownDist(e, box) + AMBIG_GAP ? 1 : 0;
-}
-function startDist(e, box) {
-  const start = e.points[0];
-  return Math.abs(box.x + box.w / 2 - start.x) + Math.abs(box.y + box.h / 2 - start.y);
-}
-function uniqueSubsegments(e, i, edges) {
-  const a = e.points[i];
-  const b = e.points[i + 1];
-  const horizontal = Math.abs(a.y - b.y) < 0.01;
-  const lo = horizontal ? Math.min(a.x, b.x) : Math.min(a.y, b.y);
-  const hi = horizontal ? Math.max(a.x, b.x) : Math.max(a.y, b.y);
-  if (hi - lo < 12) return [];
-  const line = horizontal ? a.y : a.x;
-  const cuts = [];
-  for (const other of edges) {
-    if (other.id === e.id) continue;
-    for (let j = 0; j + 1 < other.points.length; j++) {
-      const p = other.points[j];
-      const q = other.points[j + 1];
-      const otherH = Math.abs(p.y - q.y) < 0.01;
-      if (otherH !== horizontal) continue;
-      if (Math.abs((otherH ? p.y : p.x) - line) > 0.5) continue;
-      const oLo = otherH ? Math.min(p.x, q.x) : Math.min(p.y, q.y);
-      const oHi = otherH ? Math.max(p.x, q.x) : Math.max(p.y, q.y);
-      const cLo = Math.max(lo, oLo);
-      const cHi = Math.min(hi, oHi);
-      if (cHi - cLo > 4) cuts.push({ lo: cLo, hi: cHi });
-    }
-  }
-  const forward = horizontal ? b.x >= a.x : b.y >= a.y;
-  return subtractRanges(lo, hi, cuts).map((range) => {
-    if (horizontal) {
-      return forward ? { p: { x: range.lo, y: line }, q: { x: range.hi, y: line } } : { p: { x: range.hi, y: line }, q: { x: range.lo, y: line } };
-    }
-    return forward ? { p: { x: line, y: range.lo }, q: { x: line, y: range.hi } } : { p: { x: line, y: range.hi }, q: { x: line, y: range.lo } };
-  });
-}
-function subtractRanges(lo, hi, cuts) {
-  const sorted = cuts.map((c) => ({ lo: Math.max(lo, c.lo), hi: Math.min(hi, c.hi) })).filter((c) => c.hi > c.lo).sort((a, b) => a.lo - b.lo || a.hi - b.hi);
-  const out = [];
-  let cur = lo;
-  for (const cut of sorted) {
-    if (cut.lo > cur) out.push({ lo: cur, hi: cut.lo });
-    cur = Math.max(cur, cut.hi);
-  }
-  if (cur < hi) out.push({ lo: cur, hi });
-  return out.filter((range) => range.hi - range.lo >= 12);
-}
-function ownDist(e, box) {
-  let own = Number.POSITIVE_INFINITY;
-  for (let i = 0; i + 1 < e.points.length; i++) {
-    own = Math.min(own, boxSegDist(box, e.points[i], e.points[i + 1]));
-  }
-  return own;
-}
-function otherDist(geometry, e, box) {
-  let other = Number.POSITIVE_INFINITY;
-  for (const o of geometry.edges) {
-    if (o.id === e.id) continue;
-    for (let i = 0; i + 1 < o.points.length; i++) {
-      other = Math.min(other, boxSegDist(box, o.points[i], o.points[i + 1]));
-      if (other === 0) return 0;
-    }
-  }
-  return other;
-}
-function boxSegDist(box, a, b) {
-  const sb = segmentBox(a, b);
-  const dx = Math.max(sb.x - (box.x + box.w), box.x - (sb.x + sb.w), 0);
-  const dy = Math.max(sb.y - (box.y + box.h), box.y - (sb.y + sb.h), 0);
-  return Math.hypot(dx, dy);
-}
-function edgeIntersectsBox(edge, box) {
-  for (let i = 0; i + 1 < edge.points.length; i++) {
-    if (intersects(box, segmentBox(edge.points[i], edge.points[i + 1]), EDGE_CLEARANCE)) return true;
-  }
-  return false;
-}
-function segmentBox(a, b) {
-  return { x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) };
-}
-function intersects(a, b, pad = 0) {
-  return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x && a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
-}
-function compareScore(a, b) {
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    if (a[i] !== b[i]) return a[i] - b[i];
-  }
-  return a.length - b.length;
-}
-
 // src/oracle.ts
 var EPS = 0.5;
 function checkNodeLabelRoutes(geometry) {
@@ -5463,6 +6221,19 @@ function viol(code, message) {
 var fmt = (p) => `(${Math.round(p.x)},${Math.round(p.y)})`;
 var samePoint = (a, b) => Math.abs(a.x - b.x) < EPS && Math.abs(a.y - b.y) < EPS;
 function checkEndpoint(out, e, end, prev, n, which) {
+  if (n.labelSide === "inside") {
+    const lateral = Math.abs(prev.y - end.y) < EPS;
+    const side = lateral ? prev.x < n.cx ? "left" : "right" : prev.y < n.cy ? "top" : "bottom";
+    const off = lateral ? end.y - n.cy : end.x - n.cx;
+    const inset = jisInset(n, side, off);
+    const distance2 = lateral ? side === "left" ? end.x - n.x : n.x + n.w - end.x : side === "top" ? end.y - n.y : n.y + n.h - end.y;
+    if (Math.abs(off) > (lateral ? n.h : n.w) / 2 + EPS || Math.abs(distance2 - inset) > EPS) {
+      out.push(viol("O-2", `Edge ${e.id} misses the outline of ${n.id} at ${fmt(end)}`));
+      return;
+    }
+    checkApproach(out, e, end, prev, n, which);
+    return;
+  }
   if (isEventKind(n.kind)) {
     const metric = Math.hypot((end.x - n.cx) / (n.w / 2), (end.y - n.cy) / (n.h / 2));
     if (Math.abs(metric - 1) > EPS / Math.min(n.w / 2, n.h / 2)) {
@@ -5886,14 +6657,225 @@ function clonePlan(rp) {
   };
 }
 
+// src/route/message-shortcuts.ts
+function* messageShortcuts(g) {
+  if (g.pools.length < 2) return;
+  const vertical = g.orientation === "vertical";
+  const time = vertical ? "y" : "x", across = vertical ? "x" : "y";
+  const at = (n) => vertical ? n.cy : n.cx;
+  const position = (n) => vertical ? n.cx : n.cy;
+  const size = (n) => vertical ? n.w : n.h;
+  const point = (t, a) => vertical ? { x: a, y: t } : { x: t, y: a };
+  const pool = (n) => g.pools.findIndex((p) => position(n) > p[across] && position(n) < p[across] + (vertical ? p.w : p.h));
+  const nodes = new Map(g.nodes.map((n) => [n.id, n]));
+  const messages = g.edges.filter((e) => e.kind === "msg");
+  for (const e of messages) {
+    if (e.fromPool || e.points.length <= 2) continue;
+    const a = nodes.get(e.from);
+    const b = e.toPool ? void 0 : nodes.get(e.to);
+    if (!a || a.kind !== "task" || !e.toPool && (!b || at(b) !== at(a))) continue;
+    const i = pool(a), j = b ? pool(b) : g.pools.findIndex((p) => p.id === e.toPool);
+    if (i < 0 || j < 0 || Math.abs(i - j) !== 1) continue;
+    const sign = Math.sign(j - i);
+    if (b?.kind === "task") {
+      if (e.points.length < 4 || a.attachedTo || b.attachedTo) continue;
+      const limit = Math.min(vertical ? a.h : a.w, vertical ? b.h : b.w) / 2 - 10;
+      const obstacles = g.nodes.filter((n) => n !== a && n !== b).flatMap(nodeObstacles);
+      for (const offset of /* @__PURE__ */ new Set([0, -limit, limit])) {
+        const t = at(a) + offset;
+        const p = point(t, position(a) + sign * size(a) / 2);
+        const q = point(t, position(b) - sign * size(b) / 2);
+        const lo2 = Math.min(p[across], q[across]), hi2 = Math.max(p[across], q[across]);
+        if (g.edges.some((other) => other !== e && other.points.some((v) => Math.abs(v[time] - t) < 12 && v[across] > lo2 - 10 && v[across] < hi2 + 10))) continue;
+        if (obstacles.some((box) => segmentLabelHit(
+          p,
+          q,
+          { x: box.x - 4, y: box.y - 4, w: box.w + 8, h: box.h + 8 }
+        ))) continue;
+        const w = measureText(e.label ?? "", EDGE_FONT_SIZE);
+        const caption2 = vertical ? { x: p.x + (sign > 0 ? 12 : -12 - w), y: t + (offset < 0 ? -24 : 8) } : { x: t + (offset < 0 ? -24 - w : 8), y: p.y + (sign > 0 ? 12 : -27) };
+        yield { ...g, edges: g.edges.map((edge) => edge === e ? { ...edge, points: [p, q], hops: void 0, labelPos: e.label ? caption2 : void 0 } : { ...edge, hops: void 0 }) };
+      }
+      continue;
+    }
+    if (b && b.kind !== "start") continue;
+    const start = point(at(a), position(a) + sign * size(a) / 2);
+    const end = point(at(a), b ? position(b) - sign * size(b) / 2 : e.points.at(-1)[across]);
+    const changes = /* @__PURE__ */ new Map([[e, [start, end]]]);
+    const reply = messages.find((other) => !other.toPool && other.to === e.from && other.points.at(-1)[time] === at(a) && other.points.at(-1)[across] === start[across]);
+    if (reply) {
+      const p = reply.points;
+      if (p.length !== 4 || p[2][time] !== at(a) || p[1][across] !== p[2][across] || Math.abs(p[1][time] - at(a)) < 32 || (vertical ? a.h : a.w) < 48) continue;
+      const t = at(a) + Math.sign(p[1][time] - at(a)) * 16;
+      changes.set(reply, [p[0], p[1], point(t, p[2][across]), point(t, start[across])]);
+    }
+    const lo = Math.min(start[across], end[across]) - 8;
+    const hi = Math.max(start[across], end[across]) + 8;
+    if (g.edges.some((other) => !changes.has(other) && other.points.some((p) => Math.abs(p[time] - start[time]) < 8 && p[across] > lo && p[across] < hi))) continue;
+    const right = !reply || reply.points[1][time] < at(a);
+    const width = measureText(e.label ?? "", EDGE_FONT_SIZE);
+    const caption = vertical ? { x: start.x + (sign > 0 ? 14 : -22 - width), y: start.y + (right ? 8 : -8 - EDGE_FONT_SIZE - 4) } : { x: start.x + (right ? 8 : -24 - width), y: start.y + (sign > 0 ? 12 : -16 - EDGE_FONT_SIZE) };
+    yield { ...g, edges: g.edges.map((edge) => ({
+      ...edge,
+      points: changes.get(edge) ?? edge.points,
+      hops: void 0,
+      labelPos: edge === e && edge.label ? caption : edge.labelPos
+    })) };
+  }
+}
+
 // src/route/local-candidates.ts
 var direction = (a, b) => `${Math.sign(b.x - a.x)},${Math.sign(b.y - a.y)}`;
+function sameEntry(a, b) {
+  const p = a.points.at(-1), q = b.points.at(-1);
+  return p.x === q.x && p.y === q.y && direction(a.points.at(-2), p) === direction(b.points.at(-2), q);
+}
+function clearTurns(path, edge, g) {
+  const near = (p, line2) => line2.some((a, i) => {
+    const b = line2[i + 1];
+    return b && p.x > Math.min(a.x, b.x) - 8 && p.x < Math.max(a.x, b.x) + 8 && p.y > Math.min(a.y, b.y) - 8 && p.y < Math.max(a.y, b.y) + 8;
+  });
+  return !g.edges.some((other) => other !== edge && (other.points.some((p) => near(p, path)) || path.some((p) => near(p, other.points))));
+}
+function* elbows(a, b) {
+  if (a.lane === b.lane || a.attachedTo || b.attachedTo) return;
+  const dx = b.cx - a.cx, dy = b.cy - a.cy;
+  if (Math.abs(dx) < (a.w + b.w) / 2 + 16 || Math.abs(dy) < (a.h + b.h) / 2 + 16) return;
+  yield [
+    { x: a.cx + Math.sign(dx) * a.w / 2, y: a.cy },
+    { x: b.cx, y: a.cy },
+    { x: b.cx, y: b.cy - Math.sign(dy) * b.h / 2 }
+  ];
+  yield [
+    { x: a.cx, y: a.cy + Math.sign(dy) * a.h / 2 },
+    { x: a.cx, y: b.cy },
+    { x: b.cx - Math.sign(dx) * b.w / 2, y: b.cy }
+  ];
+}
+function outsideReturn(a, b, e, g) {
+  if (!e.isReturn || e.points.length !== 4 || a.lane === b.lane || a.kind !== "xor" || b.kind !== "xor" || b.label) return;
+  const lane = g.lanes.find((l) => l.id === b.lane);
+  if (!lane) return;
+  const vertical = g.orientation === "vertical";
+  const side = Math.sign(vertical ? b.cx - a.cx : b.cy - a.cy);
+  const port = (n) => vertical ? { x: n.cx + side * n.w / 2, y: n.cy } : { x: n.cx, y: n.cy + side * n.h / 2 };
+  const start = port(a), end = port(b);
+  const rail = (vertical ? lane.x + (side > 0 ? lane.w : 0) : lane.y + (side > 0 ? lane.h : 0)) - side * 12;
+  if ((rail - (vertical ? end.x : end.y)) * side < 20) return;
+  const turn = (p) => vertical ? { ...p, x: rail } : { ...p, y: rail };
+  const path = [start, turn(start), turn(end), end];
+  if (!clearTurns(path, e, g)) return;
+  const peers = g.edges.filter((other) => other !== e);
+  const crossings = (edge) => peers.reduce((sum, peer) => sum + rawHits([edge, peer]).length, 0);
+  if (crossings({ ...e, points: path }) < crossings(e)) return path;
+}
+function tighten(points, g) {
+  if (points.length !== 4) return;
+  const a = points[0], b = points[1], c = points[2], d = points[3];
+  const h = b.y === c.y;
+  const axis = h ? "y" : "x", span = h ? "x" : "y";
+  const side = Math.sign(b[axis] - a[axis]);
+  if (!side || side !== Math.sign(c[axis] - d[axis])) return;
+  let extent = Math.max(side * a[axis], side * d[axis]) + 24;
+  if (extent + 8 >= side * b[axis]) return;
+  for (const n of g.nodes) for (const box of nodeObstacles(n)) {
+    if (box[span] > Math.max(a[span], d[span]) + 10 || box[span] + (h ? box.w : box.h) < Math.min(a[span], d[span]) - 10) continue;
+    const far = side * box[axis] + (side > 0 ? h ? box.h : box.w : 0);
+    if (far <= side * b[axis]) extent = Math.max(extent, far + 20);
+  }
+  if (extent + 8 >= side * b[axis]) return;
+  return [a, { ...b, [axis]: side * extent }, { ...c, [axis]: side * extent }, d];
+}
+function slideHandoff(e, g, count) {
+  const boxes = g.nodes.flatMap(nodeObstacles);
+  const peers = g.edges.filter((other) => other !== e);
+  let best;
+  for (let i = 1; i + 2 < e.points.length; i++) {
+    const a = e.points[i - 1], b = e.points[i], c = e.points[i + 1], d = e.points[i + 2];
+    if (a.y !== b.y || b.x !== c.x || c.y !== d.y || a.x >= b.x || c.x >= d.x) continue;
+    const top = Math.min(b.y, c.y) - 8, bottom = Math.max(b.y, c.y) + 8;
+    const stops = boxes.filter((o) => o.y < bottom && o.y + o.h > top).map((o) => ({ left: o.x, right: o.x + o.w }));
+    for (const other of peers) for (let j = 1; j < other.points.length; j++) {
+      const p = other.points[j - 1], q = other.points[j];
+      if (p.x === q.x && Math.min(p.y, q.y) < bottom && Math.max(p.y, q.y) > top) {
+        stops.push({ left: p.x, right: p.x });
+      }
+    }
+    stops.push({ left: d.x, right: d.x });
+    let start = a.x;
+    for (const stop of stops.sort((u, v) => u.left - v.left)) {
+      if (start >= d.x || !count) break;
+      const gap = stop.left - start;
+      const x = start + gap / 2;
+      start = Math.max(start, stop.right);
+      if (gap < 32 || x === b.x) continue;
+      const p = { x, y: b.y }, q = { x, y: c.y };
+      const u = x > b.x ? b : c, v = x > b.x ? p : q;
+      if (boxes.some((o) => segmentLabelHit(
+        u,
+        v,
+        { x: o.x - 8, y: o.y - 8, w: o.w + 16, h: o.h + 16 }
+      ))) continue;
+      const points = e.points.slice();
+      points[i] = p;
+      points[i + 1] = q;
+      if (!clearTurns(points, e, g)) continue;
+      const trial = { ...e, points };
+      const hits = peers.reduce((n, other) => n + rawHits([trial, other]).length, 0);
+      if (hits < count) {
+        count = hits;
+        best = points;
+      }
+    }
+  }
+  return best;
+}
 function* localSequenceCandidates(g) {
   const replace = (changes) => ({
     ...g,
     edges: g.edges.map((e) => ({ ...e, points: changes.get(e.id) ?? e.points, hops: void 0 }))
   });
   const sequences = g.edges.filter((e) => e.kind === "seq");
+  const nodes = new Map(g.nodes.map((n) => [n.id, n]));
+  const horizontal = g.orientation === "horizontal";
+  const hits = horizontal ? rawHits(g.edges) : [];
+  for (const e of sequences) {
+    if (e.points.length < 4 && !(e.points.length === 3 && !e.isReturn && sequences.some((r) => r !== e && (r.isReturn || horizontal && nodes.get(e.to)?.kind === "xor") && r.to === e.to && sameEntry(e, r)))) continue;
+    const a = nodes.get(e.from), b = nodes.get(e.to);
+    if (!a || !b) continue;
+    const crossed = hits.filter((h) => h.a === e.id || h.b === e.id).length;
+    if (crossed && !e.isReturn && a.lane !== b.lane && !a.attachedTo && !b.attachedTo) {
+      const moved = slideHandoff(e, g, crossed);
+      if (moved) yield replace(/* @__PURE__ */ new Map([[e.id, moved]]));
+    }
+    const outside = outsideReturn(a, b, e, g);
+    if (outside) yield replace(/* @__PURE__ */ new Map([[e.id, outside]]));
+    const splitBypass = crossed && a.kind === "xor" && b.kind === "xor" && !b.label && e.points[0].x === a.cx && e.points.at(-1).x === b.cx;
+    if ((e.isReturn || splitBypass) && a.lane === b.lane && e.points.length === 4 && !a.attachedTo && !b.attachedTo) {
+      const lane = g.lanes.find((l) => l.id === a.lane);
+      const vertical = g.orientation === "vertical";
+      const axis = vertical ? "x" : "y";
+      const center = vertical ? a.cx : a.cy;
+      const ends = [e.points[0], e.points[3]];
+      if (lane && e.points[1][axis] === e.points[2][axis] && center === (vertical ? b.cx : b.cy) && (ends[0][axis] - center) * (ends[1][axis] - center) > 0) {
+        const path = e.points.map((p) => ({ ...p, [axis]: 2 * center - p[axis] }));
+        const limit = lane[axis] + (vertical ? lane.w : lane.h);
+        const track = Math.max(lane[axis] + 12, Math.min(limit - 12, path[1][axis]));
+        path[1][axis] = path[2][axis] = track;
+        if (Math.abs(track - center) >= Math.max(...ends.map((p) => Math.abs(p[axis] - center))) + 12 && clearTurns(path, e, g)) yield replace(/* @__PURE__ */ new Map([[e.id, path]]));
+      }
+    }
+    const bypass = tighten(e.points, g);
+    if (bypass && clearTurns(bypass, e, g)) yield replace(/* @__PURE__ */ new Map([[e.id, bypass]]));
+    for (const path of elbows(a, b)) {
+      if (!clearTurns(path, e, g)) continue;
+      if (g.nodes.some((n) => n !== a && n !== b && nodeObstacles(n).some((box) => {
+        const padded = { x: box.x - 8, y: box.y - 8, w: box.w + 16, h: box.h + 16 };
+        return segmentLabelHit(path[0], path[1], padded) || segmentLabelHit(path[1], path[2], padded);
+      }))) continue;
+      yield replace(/* @__PURE__ */ new Map([[e.id, path]]));
+    }
+  }
   for (let i = 0; i < sequences.length; i++) {
     const a = sequences[i];
     for (const b of sequences.slice(i + 1)) {
@@ -5901,12 +6883,12 @@ function* localSequenceCandidates(g) {
       const ap = a.points.at(-1), bp = b.points.at(-1);
       const aq = a.points.at(-2), bq = b.points.at(-2);
       if (direction(aq, ap) !== direction(bq, bp)) continue;
-      const horizontal = aq.y === ap.y;
-      if (horizontal ? ap.x !== bp.x : ap.y !== bp.y) continue;
+      const horizontal2 = aq.y === ap.y;
+      if (horizontal2 ? ap.x !== bp.x : ap.y !== bp.y) continue;
       const tail = (e, port) => {
         const p = e.points.slice(0, -2);
         const q = e.points.at(-2);
-        return [...p, horizontal ? { x: q.x, y: port.y } : { x: port.x, y: q.y }, { ...port }];
+        return [...p, horizontal2 ? { x: q.x, y: port.y } : { x: port.x, y: q.y }, { ...port }];
       };
       yield replace(/* @__PURE__ */ new Map([[a.id, tail(a, bp)], [b.id, tail(b, ap)]]));
     }
@@ -6003,7 +6985,34 @@ function improveDataAssociationsOnce(geometry) {
 }
 function* connectedRouteCandidates(geometry) {
   const eligible = geometry.edges.filter((e) => e.kind === "seq" || e.kind === "assoc" && (!e.assocKind || e.assocKind === "data"));
+  for (const edge of eligible) {
+    if (edge.kind !== "assoc" || edge.points.length < 4) continue;
+    const a = geometry.nodes.find((n) => n.id === edge.from), b = geometry.nodes.find((n) => n.id === edge.to);
+    if (!a || !b || a.lane !== b.lane || a.kind !== "doc" || b.kind !== "task") continue;
+    const horizontal = a.cy === b.cy;
+    if (!horizontal && a.cx !== b.cx) continue;
+    const points = horizontal ? [sidePort(a, a.cx < b.cx ? "right" : "left", a.cy).point, sidePort(b, a.cx < b.cx ? "left" : "right", b.cy).point] : [sidePort(a, a.cy < b.cy ? "bottom" : "top", a.cx).point, sidePort(b, a.cy < b.cy ? "top" : "bottom", b.cx).point];
+    if (Math.abs(points[0].x - points[1].x) + Math.abs(points[0].y - points[1].y) < MIN_VISUAL_SEGMENT) continue;
+    yield { ...geometry, edges: geometry.edges.map((e) => ({ ...e, points: e === edge ? points : e.points, hops: void 0 })) };
+  }
   const hits = rawHits(geometry.edges);
+  const crossed = new Set(hits.flatMap((h) => [h.a, h.b]));
+  for (const edge of eligible) {
+    if (edge.kind !== "assoc" || !crossed.has(edge.id) || edge.points.length < 4) continue;
+    const writer = geometry.nodes.find((n) => n.id === edge.from);
+    const record = geometry.nodes.find((n) => n.id === edge.to);
+    if (writer?.kind !== "task" || record?.kind !== "doc" && record?.kind !== "store") continue;
+    const end = edge.points.at(-1), prev = edge.points.at(-2);
+    const across = prev.y === end.y;
+    const side = across ? end.y < writer.cy ? "top" : "bottom" : end.x < writer.cx ? "left" : "right";
+    const start = sidePort(writer, side, across ? writer.cx : writer.cy).point;
+    const bend = across ? { x: start.x, y: end.y } : { x: end.x, y: start.y };
+    if ((across ? (bend.y - start.y) * Math.sign(end.y - writer.cy) : (bend.x - start.x) * Math.sign(end.x - writer.cx)) < MIN_VISUAL_SEGMENT) continue;
+    if ((across ? (end.x - bend.x) * Math.sign(end.x - prev.x) : (end.y - bend.y) * Math.sign(end.y - prev.y)) < MIN_VISUAL_SEGMENT) continue;
+    const points = [start, bend, end];
+    const edges = geometry.edges.map((e) => ({ ...e, points: e === edge ? points : e.points, hops: void 0 }));
+    if (rawHits(edges).length < hits.length) yield { ...geometry, edges };
+  }
   const labelHits = new Set(inspectNodeLabelRoutes(geometry).map((h) => h.edgeId));
   const groups = [];
   for (const node of geometry.nodes) {
@@ -6252,13 +7261,13 @@ function shortestPaths(geometry, edge, others, options = {}) {
   const faces = /* @__PURE__ */ new Set();
   for (const finish of finishes) {
     if (root[finish.state] < 0) continue;
-    const grid = [];
+    const grid2 = [];
     for (let state = finish.state; state >= 0; state = prev[state]) {
-      grid.push(points[Math.floor(state / 2)]);
+      grid2.push(points[Math.floor(state / 2)]);
       if (prev[state] < 0) break;
     }
-    grid.reverse();
-    const path = simplify([usableSources[root[finish.state]].point, ...grid, finish.target.point]);
+    grid2.reverse();
+    const path = simplify([usableSources[root[finish.state]].point, ...grid2, finish.target.point]);
     const pathId = pathKey(path);
     if (seen.has(pathId)) continue;
     const face = `${portSide(from, path[0])}:${portSide(to, path.at(-1))}`;
@@ -6285,7 +7294,7 @@ function boundaryRayPorts(node) {
 function sidePort(node, side, at) {
   at = Math.round(at * 100) / 100;
   const r = isEventKind(node.kind) ? node.w / 2 : 0;
-  const inset = (off) => isGatewayKind(node.kind) ? Math.abs(off) : r > 0 ? r - Math.sqrt(Math.max(0, r * r - off * off)) : 0;
+  const inset = (off) => node.labelSide === "inside" ? jisInset(node, side, off) : isGatewayKind(node.kind) ? Math.abs(off) : r > 0 ? r - Math.sqrt(Math.max(0, r * r - off * off)) : 0;
   if (side === "left") {
     const x = node.x + inset(at - node.cy);
     return { point: { x, y: at }, stub: { x: node.x - PORT_STEM, y: at }, dir: 0 };
@@ -6394,10 +7403,10 @@ function conflictComponents(edges, nodes) {
     let bestDistance = Infinity;
     for (let start = 0; start + ordered.length <= candidates.length; start++) {
       const window = candidates.slice(start, start + ordered.length);
-      const distance = window.reduce((sum, candidate, i) => sum + Math.abs(candidate.at - ordered[i].at), 0);
-      if (distance < bestDistance) {
+      const distance2 = window.reduce((sum, candidate, i) => sum + Math.abs(candidate.at - ordered[i].at), 0);
+      if (distance2 < bestDistance) {
         best = window;
-        bestDistance = distance;
+        bestDistance = distance2;
       }
     }
     for (let i = 0; i < ordered.length; i++) {
@@ -6694,15 +7703,15 @@ var EVENT_MARKER_SET = /* @__PURE__ */ new Set([
   "parallelMultiple"
 ]);
 function eventMarker(trigger, filled, cx, cy, stroke) {
-  const fill = filled ? stroke : "none";
+  const fill2 = filled ? stroke : "none";
   const inner = filled ? "#ffffff" : stroke;
-  const s = `fill="${fill}" stroke="${stroke}" stroke-width="1.1" stroke-linejoin="round"`;
-  const line = `fill="none" stroke="${stroke}" stroke-width="1.1" stroke-linecap="round"`;
-  const body = markerPath(trigger, filled, cx, cy, s, line, inner);
+  const s = `fill="${fill2}" stroke="${stroke}" stroke-width="1.1" stroke-linejoin="round"`;
+  const line2 = `fill="none" stroke="${stroke}" stroke-width="1.1" stroke-linecap="round"`;
+  const body = markerPath(trigger, filled, cx, cy, s, line2, inner);
   if (body === "") return "";
   return stamp(body, `data-event-marker="${trigger}" data-event-filled="${filled ? "true" : "false"}"`);
 }
-function markerPath(trigger, filled, cx, cy, s, line, inner) {
+function markerPath(trigger, filled, cx, cy, s, line2, inner) {
   switch (trigger) {
     case "message": {
       const w = 14, h = 10;
@@ -6710,13 +7719,13 @@ function markerPath(trigger, filled, cx, cy, s, line, inner) {
       return `<rect x="${x}" y="${y}" width="${w}" height="${h}" ${s}/><path d="M ${x} ${y} L ${cx} ${cy + 1} L ${x + w} ${y}" fill="none" stroke="${filled ? "#ffffff" : inner}" stroke-width="1.1"/>`;
     }
     case "timer":
-      return `<circle cx="${cx}" cy="${cy}" r="8" fill="none" stroke="${strokeOf(s)}" stroke-width="1.1"/><circle cx="${cx}" cy="${cy}" r="6.2" fill="none" stroke="${strokeOf(s)}" stroke-width="0.9"/><path d="M ${cx} ${cy} L ${cx} ${cy - 4.2} M ${cx} ${cy} L ${cx + 3.2} ${cy + 1.6}" ${line}/>`;
+      return `<circle cx="${cx}" cy="${cy}" r="8" fill="none" stroke="${strokeOf(s)}" stroke-width="1.1"/><circle cx="${cx}" cy="${cy}" r="6.2" fill="none" stroke="${strokeOf(s)}" stroke-width="0.9"/><path d="M ${cx} ${cy} L ${cx} ${cy - 4.2} M ${cx} ${cy} L ${cx + 3.2} ${cy + 1.6}" ${line2}/>`;
     case "error":
       return `<path d="M ${cx - 1.2} ${cy - 7.2} L ${cx + 4.2} ${cy - 0.6} L ${cx + 0.6} ${cy - 0.6} L ${cx + 2.4} ${cy + 7.2} L ${cx - 4.4} ${cy + 0.4} L ${cx - 0.2} ${cy + 0.4} Z" ${s}/>`;
     case "escalation":
       return `<path d="M ${cx} ${cy - 7.2} L ${cx + 5.6} ${cy + 6.4} L ${cx} ${cy + 2.4} L ${cx - 5.6} ${cy + 6.4} Z" ${s}/>`;
     case "cancel":
-      return `<path d="M ${cx - 5.2} ${cy - 5.2} L ${cx + 5.2} ${cy + 5.2} M ${cx + 5.2} ${cy - 5.2} L ${cx - 5.2} ${cy + 5.2}" ${line.replace('stroke-width="1.1"', 'stroke-width="1.8"')}/>`;
+      return `<path d="M ${cx - 5.2} ${cy - 5.2} L ${cx + 5.2} ${cy + 5.2} M ${cx + 5.2} ${cy - 5.2} L ${cx - 5.2} ${cy + 5.2}" ${line2.replace('stroke-width="1.1"', 'stroke-width="1.8"')}/>`;
     case "compensation":
       return `<path d="M ${cx + 6.2} ${cy - 5.4} L ${cx - 0.2} ${cy} L ${cx + 6.2} ${cy + 5.4} Z" ${s}/><path d="M ${cx + 0.4} ${cy - 5.4} L ${cx - 6} ${cy} L ${cx + 0.4} ${cy + 5.4} Z" ${s}/>`;
     case "conditional": {
@@ -6732,7 +7741,7 @@ function markerPath(trigger, filled, cx, cy, s, line, inner) {
     case "multiple":
       return pentagon(cx, cy, 7, s);
     case "parallelMultiple":
-      return `<path d="M ${cx} ${cy - 6.5} L ${cx} ${cy + 6.5} M ${cx - 6.5} ${cy} L ${cx + 6.5} ${cy}" ${line.replace('stroke-width="1.1"', 'stroke-width="1.8"')}/>`;
+      return `<path d="M ${cx} ${cy - 6.5} L ${cx} ${cy + 6.5} M ${cx - 6.5} ${cy} L ${cx + 6.5} ${cy}" ${line2.replace('stroke-width="1.1"', 'stroke-width="1.8"')}/>`;
     default:
       return "";
   }
@@ -6932,11 +7941,27 @@ var C = {
   provisional: "#b45309",
   title: "#18181b"
 };
-function renderSvg(geo, version = "dev") {
+function sideHeading(label, x, y, height, pool) {
+  const weight = pool ? ' font-weight="600"' : "";
+  const font = `font-size="12"${weight}`;
+  const align = `fill="${C.subText}" text-anchor="middle" dominant-baseline="central"`;
+  const chars = Array.from(label);
+  if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々・]+$/u.test(label) && !/[\uff61-\uff9f]/u.test(label) && chars.length * 12 + 16 <= height) {
+    const step = Math.min(14, (height - 16) / chars.length);
+    const spans = chars.map((ch, i) => {
+      const cy = y + (i - (chars.length - 1) / 2) * step;
+      return `<tspan x="${x}" y="${cy.toFixed(2)}">${esc(ch)}</tspan>`;
+    });
+    return `<text ${font} ${align} aria-label="${esc(label)}">${spans.join("")}</text>`;
+  }
+  const fit = pool ? "" : ` textLength="${measureText(label, 12).toFixed(1)}" lengthAdjust="spacingAndGlyphs"`;
+  return `<text x="${x}" y="${y}" ${font}${fit} ${align} transform="rotate(-90 ${x} ${y})">${esc(label)}</text>`;
+}
+function renderSvg(geo, version = "dev", style2 = "bpmn") {
   const gid = idAllocator();
   const parts = [];
   parts.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" data-process-model-generator="${esc(version)}" width="${geo.width}" height="${geo.height}" viewBox="0 0 ${geo.width} ${geo.height}" font-family="${esc(FONT)}">`
+    `<svg xmlns="http://www.w3.org/2000/svg" data-process-model-generator="${esc(version)}"${style2 === "jis" ? ' data-style="jis"' : ""} width="${geo.width}" height="${geo.height}" viewBox="0 0 ${geo.width} ${geo.height}" font-family="${esc(FONT)}">`
   );
   parts.push(`<rect width="${geo.width}" height="${geo.height}" fill="${C.bg}"/>`);
   if (geo.title) {
@@ -6955,7 +7980,12 @@ function renderSvg(geo, version = "dev") {
       out.push(`<rect x="${lane.x}" y="${lane.y}" width="${lane.w}" height="${lane.h}" fill="#f1f1f3" stroke="#a1a1aa" stroke-width="1.5"/>`);
       const bx = lane.x + lane.w / 2;
       const by = lane.y + lane.h / 2;
-      if (vertical) {
+      if (vertical && style2 === "jis" && measureText(lane.label, 12) <= lane.w - 12) {
+        out.push(
+          `<rect x="${lane.x}" y="${lane.y}" width="${lane.w}" height="${poolHeaderT}" fill="#e4e4e7"/>`,
+          text(lane.label, bx, lane.y + poolHeaderT / 2, 12, C.subText, "middle", 600, true)
+        );
+      } else if (vertical) {
         out.push(
           `<text x="${bx}" y="${by}" font-size="13" font-weight="600" fill="${C.subText}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${bx} ${by})">${esc(lane.label)}</text>`
         );
@@ -6983,11 +8013,7 @@ function renderSvg(geo, version = "dev") {
         `<text x="${ix + iw / 2}" y="${iy + laneHeaderT / 2}" font-size="12" textLength="${measureText(lane.label, 12).toFixed(1)}" lengthAdjust="spacingAndGlyphs" fill="${C.subText}" text-anchor="middle" dominant-baseline="central">${esc(lane.label)}</text>`
       );
     } else {
-      const lx = ix + laneHeaderT / 2;
-      const ly = lane.y + lane.h / 2;
-      out.push(
-        `<text x="${lx}" y="${ly}" font-size="12" textLength="${measureText(lane.label, 12).toFixed(1)}" lengthAdjust="spacingAndGlyphs" fill="${C.subText}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${lx} ${ly})">${esc(lane.label)}</text>`
-      );
+      out.push(sideHeading(lane.label, ix + laneHeaderT / 2, lane.y + lane.h / 2, lane.h, false));
     }
     return out.join("\n");
   };
@@ -7007,11 +8033,7 @@ function renderSvg(geo, version = "dev") {
           );
         } else {
           inner.push(`<rect x="${pool.x}" y="${pool.y}" width="${poolHeaderT}" height="${pool.h}" fill="#e4e4e7"/>`);
-          const px = pool.x + poolHeaderT / 2;
-          const py = pool.y + pool.h / 2;
-          inner.push(
-            `<text x="${px}" y="${py}" font-size="12" font-weight="600" fill="${C.subText}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${px} ${py})">${esc(pool.label)}</text>`
-          );
+          inner.push(sideHeading(pool.label, pool.x + poolHeaderT / 2, pool.y + pool.h / 2, pool.h, true));
         }
       }
       geo.lanes.forEach((lane, i) => {
@@ -7029,7 +8051,12 @@ function renderSvg(geo, version = "dev") {
   }
   parts.push(layer("layer-band", band));
   const emphasizedNodes = new Set(geo.edges.filter((e) => e.mainHint).flatMap((e) => [e.from, e.to]));
-  parts.push(layer("layer-edges", geo.edges.map((e) => group(gid("edge", e.id), renderEdge(e)))));
+  const wires = [], bridges = [];
+  for (const e of geo.edges) {
+    const layer2 = e.kind === "msg" && e.hops?.length ? bridges : wires;
+    layer2.push(group(gid("edge", e.id), renderEdge(e)));
+  }
+  parts.push(layer("layer-edges", [...wires, ...bridges]));
   parts.push(layer("layer-nodes", geo.nodes.map((n) => group(gid("node", n.id), renderNode(n, emphasizedNodes.has(n.id))))));
   parts.push("</svg>");
   return parts.join("\n");
@@ -7056,9 +8083,59 @@ function idAllocator() {
     return id;
   };
 }
+function renderJisNode(n, stroke, sw) {
+  const { x, y, w, h, cx, cy } = n;
+  const attrs = `fill="${C.nodeFill}" stroke="${stroke}" stroke-width="${sw}"${n.provisional ? ' stroke-dasharray="5 3"' : ""}`;
+  const box = `x="${x}" y="${y}" width="${w}" height="${h}"`;
+  const path = (kind, d) => `<path data-jis="${kind}" d="${d}" ${attrs}/>`;
+  const out = [];
+  let shift = 0;
+  switch (n.kind) {
+    case "start":
+    case "end":
+      out.push(`<rect data-jis="terminal" ${box} rx="${h / 2}" ${attrs}/>`);
+      break;
+    case "xor":
+      out.push(isJisConnector(n) ? `<circle data-jis="connector" cx="${cx}" cy="${cy}" r="${w / 2}" ${attrs}/>` : path("decision", `M ${cx} ${y} L ${x + w} ${cy} L ${cx} ${y + h} L ${x} ${cy} Z`));
+      break;
+    case "and":
+      out.push(path("parallel", `M ${x} ${y} h ${w} M ${x} ${y + h} h ${w}`));
+      break;
+    case "task": {
+      const predefined = n.subtype === "call" || n.subtype === "sub";
+      out.push(`<rect data-jis="${predefined ? "predefined" : "process"}" ${box} ${attrs}/>`);
+      if (predefined) out.push(path("bars", `M ${x + 8} ${y} v ${h} M ${x + w - 8} ${y} v ${h}`));
+      break;
+    }
+    case "doc":
+      if (n.subtype === "input" || n.subtype === "output") {
+        out.push(path("data", `M ${x + DATA_SLANT} ${y} H ${x + w} L ${x + w - DATA_SLANT} ${y + h} H ${x} Z`));
+      } else {
+        const bottom = y + h - WAVE_INSET;
+        out.push(path("document", `M ${x} ${bottom} C ${x + w / 3} ${bottom + WAVE_CONTROL} ${x + 2 * w / 3} ${bottom - WAVE_CONTROL} ${x + w} ${bottom} V ${y} H ${x} Z`));
+        shift = -WAVE_INSET;
+      }
+      break;
+    case "store": {
+      const r = DISK_RISE;
+      out.push(
+        path("store", `M ${x} ${y + r} V ${y + h - r} A ${w / 2} ${r} 0 0 0 ${x + w} ${y + h - r} V ${y + r} Z`),
+        `<ellipse cx="${cx}" cy="${y + r}" rx="${w / 2}" ry="${r}" ${attrs}/>`
+      );
+      shift = r;
+      break;
+    }
+  }
+  n.labelLines.forEach((line2, i) => {
+    const baseline = cy + shift + (i - (n.labelLines.length - 1) / 2) * LINE_H;
+    out.push(text(line2, cx, baseline, FONT_SIZE, C.text, "middle", 400, true));
+  });
+  return out.join("\n");
+}
 function renderNode(n, emphasized) {
   const stroke = n.provisional ? C.provisional : emphasized ? C.nodeSpine : C.node;
   const sw = emphasized ? 1.6 : 1.25;
+  if (n.labelSide === "inside") return renderJisNode(n, stroke, sw);
   const out = [];
   if (n.kind === "task") {
     const isCall = n.subtype === "call";
@@ -7082,9 +8159,9 @@ function renderNode(n, emphasized) {
     out.push(activityBottomMarkers(n, stroke));
     const total = n.labelLines.length * LINE_H;
     const shift = (hasTopTaskIcon(n) ? 6 : 0) + (hasBottomActivityMarker(n) ? -7 : 0);
-    n.labelLines.forEach((line, i) => {
+    n.labelLines.forEach((line2, i) => {
       const y = n.cy + shift - total / 2 + i * LINE_H + LINE_H / 2;
-      out.push(text(line, n.cx, y, FONT_SIZE, C.text, "middle", 400, true));
+      out.push(text(line2, n.cx, y, FONT_SIZE, C.text, "middle", 400, true));
     });
     return out.join("\n");
   }
@@ -7117,9 +8194,9 @@ function renderNode(n, emphasized) {
       `<path d="M ${x + 8} ${y} H ${x} V ${y + h} H ${x + 8}" fill="none" stroke="${stroke}" stroke-width="1.1"/>`
     );
     const totalNH = n.labelLines.length * OUT_LABEL_LINE_H;
-    n.labelLines.forEach((line, i) => {
+    n.labelLines.forEach((line2, i) => {
       const ly = n.cy - totalNH / 2 + i * OUT_LABEL_LINE_H + OUT_LABEL_LINE_H / 2;
-      out.push(text(line, x + 6, ly, OUT_LABEL_FONT, C.subText, "start", 400, true, true));
+      out.push(text(line2, x + 6, ly, OUT_LABEL_FONT, C.subText, "start", 400, true, true));
     });
     return out.join("\n");
   }
@@ -7129,9 +8206,9 @@ function renderNode(n, emphasized) {
       `<rect data-artifact="group" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="6" fill="none" stroke="${stroke}" stroke-width="1.2"${gDash}/>`
     );
     const totalGH = n.labelLines.length * OUT_LABEL_LINE_H;
-    n.labelLines.forEach((line, i) => {
+    n.labelLines.forEach((line2, i) => {
       const ly = n.y + 8 + i * OUT_LABEL_LINE_H + OUT_LABEL_LINE_H / 2;
-      out.push(text(line, n.cx, ly, OUT_LABEL_FONT, C.subText, "middle", 400, true, true));
+      out.push(text(line2, n.cx, ly, OUT_LABEL_FONT, C.subText, "middle", 400, true, true));
     });
     if (totalGH === 0) {
     }
@@ -7174,8 +8251,8 @@ function renderNode(n, emphasized) {
 function renderExternalNodeLabel(n) {
   const label = externalNodeLabel(n);
   if (!label) return "";
-  return n.labelLines.map((line, i) => text(
-    line,
+  return n.labelLines.map((line2, i) => text(
+    line2,
     label.x,
     label.box.y + (i + 0.5) * OUT_LABEL_LINE_H,
     OUT_LABEL_FONT,
@@ -7212,7 +8289,13 @@ function renderEdge(e) {
   const condAttr = e.isConditional ? ' data-edge-conditional="true"' : "";
   const mainAttr = e.mainHint ? ' data-main-path="true"' : "";
   const returnAttr = e.returnHint ? ' data-return-hint="true"' : "";
-  out.push(`<path d="${pathWithHops(linePts, e.hops)}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}${assocAttr}${defaultAttr}${condAttr}${mainAttr}${returnAttr}/>`);
+  const bridges = [];
+  const path = pathWithHops(linePts, e.hops, isMsg ? bridges : void 0);
+  out.push(`<path d="${path}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}${assocAttr}${defaultAttr}${condAttr}${mainAttr}${returnAttr}/>`);
+  if (bridges.length) {
+    out.push(`<path d="${bridges.join(" ")}" fill="none" stroke="${C.bg}" stroke-width="${sw + 4}"/>`);
+    out.push(`<path data-message-bridge="true" d="${bridges.join(" ")}" fill="none" stroke="${stroke}" stroke-width="${sw}"/>`);
+  }
   const bx = last.x - dx * ARROW_L;
   const by = last.y - dy * ARROW_L;
   const px = dy !== 0 ? ARROW_W / 2 : 0;
@@ -7249,7 +8332,7 @@ function renderEdge(e) {
     out.push(conditionalDiamond(pts[0], pts[1], stroke));
   }
   if (e.label && e.labelPos) {
-    out.push(text(e.label, e.labelPos.x, e.labelPos.y + EDGE_FONT_SIZE / 2 + 2, EDGE_FONT_SIZE, C.subText, "start", 400, false, true));
+    out.push(text(e.label, e.labelPos.x, e.labelPos.y + EDGE_FONT_SIZE / 2 + 2, EDGE_FONT_SIZE, C.subText, "start", 400, true, true));
   }
   return out.join("\n");
 }
@@ -7277,7 +8360,7 @@ function conditionalDiamond(a, b, stroke) {
   const s = 4;
   return `<path data-conditional-diamond="true" d="M ${cx + ux * s} ${cy + uy * s} L ${cx - uy * s} ${cy + ux * s} L ${cx - ux * s} ${cy - uy * s} L ${cx + uy * s} ${cy - ux * s} Z" fill="${C.nodeFill}" stroke="${stroke}" stroke-width="1.1"/>`;
 }
-function pathWithHops(pts, hops) {
+function pathWithHops(pts, hops, bridges) {
   let d = `M ${pts[0].x} ${pts[0].y}`;
   for (let k = 0; k + 1 < pts.length; k++) {
     const a = pts[k];
@@ -7307,23 +8390,21 @@ function pathWithHops(pts, hops) {
     for (const c of clusters) {
       const [start, end] = dir > 0 ? [c.lo - HOP_R, c.hi + HOP_R] : [c.hi + HOP_R, c.lo - HOP_R];
       const rLong = Math.abs(end - start) / 2;
-      if (horizontal) {
-        d += ` L ${start} ${a.y} A ${rLong} ${HOP_R} 0 0 ${sweep} ${end} ${a.y}`;
-      } else {
-        d += ` L ${a.x} ${start} A ${HOP_R} ${rLong} 0 0 ${sweep} ${a.x} ${end}`;
-      }
+      const arc = horizontal ? `${start} ${a.y} A ${rLong} ${HOP_R} 0 0 ${sweep} ${end} ${a.y}` : `${a.x} ${start} A ${HOP_R} ${rLong} 0 0 ${sweep} ${a.x} ${end}`;
+      d += ` L ${arc}`;
+      bridges?.push(`M ${arc}`);
     }
     d += ` L ${b.x} ${b.y}`;
   }
   return d;
 }
-function text(s, x, y, size, fill, anchor = "start", weight = 400, forceWidth = false, halo = false) {
+function text(s, x, y, size, fill2, anchor2 = "start", weight = 400, forceWidth = false, halo = false) {
   if (s === "") return "";
   const w = measureText(s, size);
   const tl = forceWidth ? ` textLength="${w.toFixed(1)}" lengthAdjust="spacingAndGlyphs"` : "";
   const haloAttr = halo ? ` paint-order="stroke" stroke="#ffffff" stroke-width="3"` : "";
   const weightAttr = weight !== 400 ? ` font-weight="${weight}"` : "";
-  return `<text x="${x}" y="${y}" font-size="${size}" fill="${fill}" text-anchor="${anchor}" dominant-baseline="central"${weightAttr}${haloAttr}${tl}>${esc(s)}</text>`;
+  return `<text x="${x}" y="${y}" font-size="${size}" fill="${fill2}" text-anchor="${anchor2}" dominant-baseline="central"${weightAttr}${haloAttr}${tl}>${esc(s)}</text>`;
 }
 function esc(s) {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
@@ -7333,7 +8414,7 @@ function esc(s) {
 var CompileError = class extends Error {
   constructor(diagnostics) {
     super(
-      "\u30B3\u30F3\u30D1\u30A4\u30EB\u30A8\u30E9\u30FC:\n" + diagnostics.filter((d) => d.level === "error").map((d) => `  ${d.code}: ${d.message}`).join("\n")
+      "\u30B3\u30F3\u30D1\u30A4\u30EB\u30A8\u30E9\u30FC:\n" + diagnostics.filter((d) => d.level === "error").map((d) => `  ${d.code}${d.line === void 0 ? "" : " (line " + d.line + ")"}: ${d.message}`).join("\n")
     );
     this.diagnostics = diagnostics;
   }
@@ -7347,26 +8428,53 @@ function compile(source, opts = {}) {
   if (strict2 && diagnostics.some((d) => d.level === "error")) {
     throw new CompileError(diagnostics);
   }
+  if (opts.style === "jis") {
+    const issues = checkJis(ir);
+    diagnostics.push(...issues);
+    if (issues.some((d) => d.level === "error")) throw new CompileError(diagnostics);
+  }
   const normalized = normalize(ir, strict2);
   const diags = [...diagnostics, ...normalized.report];
   if (strict2 && normalized.report.some((d) => d.level === "error")) {
     throw new CompileError(diags);
   }
-  const orientation = normalized.orientation ?? opts.orientation ?? "horizontal";
+  const result = draw(normalized, opts, diags);
+  const candidate = strict2 && opts.optimizePlacement !== false && laneOrderCandidate(ir);
+  if (candidate) {
+    try {
+      const preview = draw({ ...normalized, lanes: candidate.lanes }, opts, []);
+      const before = laneMetrics(result.geometry), after = laneMetrics(preview.geometry);
+      const keys = Object.keys(before);
+      if (keys.every((key2) => after[key2] <= before[key2])) {
+        diags.push({
+          level: "info",
+          code: "N-542",
+          message: `If lane order is flexible, compare ${candidate.changes.join("; ")}. Preview: crossings ${before.crossings} -> ${after.crossings}, bends ${before.bends} -> ${after.bends}, wire length ${before.length} -> ${after.length}.`
+        });
+      }
+    } catch (error) {
+      if (!(error instanceof CompileError)) throw error;
+    }
+  }
+  return result;
+}
+function draw(normalized, opts, diags) {
+  const strict2 = opts.strict ?? false;
+  const orientation = normalized.orientation ?? opts.orientation ?? (opts.style === "jis" ? "vertical" : "horizontal");
   const vertical = orientation === "vertical";
   const labelCrossMinus = crossMinusLabelEvents(normalized);
-  const cells2 = measureNodes(normalized.nodes, labelCrossMinus, orientation);
+  const cells2 = measureNodes(normalized.nodes, labelCrossMinus, orientation, opts.style, normalized.edges);
   const placement = place(normalized);
   const cellsL = vertical ? transposeCells(cells2) : cells2;
   const titleShift = vertical && normalized.title ? TITLE_H : 0;
-  const assemble = (plan, candidatePlacement = placement) => {
+  const assemble = (plan, candidatePlacement, measured, compact) => {
     const planL = vertical ? {
       ...plan,
       gutterLabelNeed: new Map(
         [...plan.gutterLabelNeed].map(([gi, w]) => [gi, Math.min(w, VERT_GUTTER_LABEL_NEED)])
       )
     } : plan;
-    const coords = computeCoords(normalized, candidatePlacement, cellsL, planL, !vertical);
+    const coords = computeCoords(normalized, candidatePlacement, measured, planL, !vertical, compact);
     const edges2 = wire(normalized, planL, coords, orientation, titleShift);
     const nodes = normalized.nodes.map((n) => {
       const lg = coords.nodeGeom.get(n.id);
@@ -7399,8 +8507,10 @@ function compile(source, opts = {}) {
     violations: checkOracle(normalized, assembled.geometry),
     labelReport: assembled.labelReport
   });
-  const solvePlacement = (candidatePlacement) => {
-    const materialize = (plan) => assemble(plan, candidatePlacement);
+  const noNewInterference = (old, next) => inspectNodeLabelRoutes(next.geometry).length <= inspectNodeLabelRoutes(old.geometry).length && next.labelReport.nodeHits <= old.labelReport.nodeHits && next.labelReport.edgeHits <= old.labelReport.edgeHits && next.labelReport.labelHits <= old.labelReport.labelHits && next.labelReport.stolen <= old.labelReport.stolen && next.labelReport.ambiguous <= old.labelReport.ambiguous && !next.geometry.edges.some((a, i) => next.geometry.edges.slice(i + 1).some((b, j) => sharedPair(a, b) > sharedPair(old.geometry.edges[i], old.geometry.edges[i + 1 + j]) + 0.01));
+  const solvePlacement = (candidatePlacement, compact = false) => {
+    const measured = compact ? measureNodes(normalized.nodes, labelCrossMinus, orientation, opts.style, normalized.edges, true) : cellsL;
+    const materialize = (plan) => assemble(plan, candidatePlacement, measured, compact);
     const adopted2 = /* @__PURE__ */ new Set();
     let selected2 = candidateOf("baseline", materialize(route(normalized, candidatePlacement, false)));
     const consider = (candidate) => {
@@ -7412,6 +8522,16 @@ function compile(source, opts = {}) {
     };
     consider(candidateOf("improved", materialize(route(normalized, candidatePlacement, true))));
     const readability = adopted2.has("improved");
+    if (!vertical && opts.style === "jis") {
+      const hits = rawHits(selected2.geometry.edges);
+      const crossed = new Set(hits.flatMap((h) => [h.a, h.b]));
+      const returns = selected2.geometry.edges.filter((e) => e.kind === "seq" && e.isReturn && crossed.has(e.id));
+      for (const e of returns.slice(0, 4)) {
+        const old = selected2.geometry;
+        const trial = candidateOf("target-return", materialize(route(normalized, candidatePlacement, true, { targetReturn: e.id })));
+        if (!trial.violations.length && rawHits(trial.geometry.edges).length < rawHits(old.edges).length && trial.geometry.width <= old.width && trial.geometry.height <= old.height + 24 && noNewInterference(selected2, trial)) consider(trial);
+      }
+    }
     const refinedAssembled = improveRouting(normalized, candidatePlacement, readability, materialize, selected2.assembled);
     if (refinedAssembled.geometry.edges !== selected2.geometry.edges) consider(candidateOf("refined", refinedAssembled));
     const oarspGeometry = improveDataAssociations(selected2.geometry);
@@ -7422,7 +8542,11 @@ function compile(source, opts = {}) {
     }
     {
       const before = selected2;
-      for (const connected of connectedRouteCandidates(before.geometry)) {
+      function* candidates() {
+        yield* connectedRouteCandidates(before.geometry);
+        yield* messageShortcuts(before.geometry);
+      }
+      for (const connected of candidates()) {
         const geometry2 = { ...connected, edges: connected.edges.map((e, i) => e.points === before.geometry.edges[i].points ? { ...selected2.geometry.edges[i], hops: void 0 } : e) };
         if (rawHits(geometry2.edges).length > rawHits(selected2.geometry.edges).length) continue;
         if (checkOracle(normalized, geometry2).length > 0) continue;
@@ -7453,19 +8577,71 @@ function compile(source, opts = {}) {
   if (opts.optimizePlacement !== false) {
     const original = solution;
     for (const proposed of localPlacementCandidates(normalized, original.placement, original.selected.geometry)) {
-      const candidatePlacement = { ...proposed, row: new Map(proposed.row) };
+      const candidatePlacement = {
+        ...solution.placement,
+        row: new Map(proposed.row),
+        reserved: new Map(solution.placement.reserved),
+        laneRows: new Map(solution.placement.laneRows)
+      };
+      for (const [lane, runs] of proposed.reserved) {
+        if (runs === original.placement.reserved.get(lane)) continue;
+        candidatePlacement.reserved.set(lane, runs);
+        candidatePlacement.laneRows.set(lane, proposed.laneRows.get(lane));
+      }
       for (const [id, row] of original.placement.row) {
         if (proposed.row.get(id) === row) candidatePlacement.row.set(id, solution.placement.row.get(id));
       }
       const candidate = solvePlacement(candidatePlacement);
       const old = solution.selected, next = candidate.selected;
-      if (rawHits(next.geometry.edges).length >= rawHits(old.geometry.edges).length || inspectNodeLabelRoutes(next.geometry).length > inspectNodeLabelRoutes(old.geometry).length || next.labelReport.nodeHits > old.labelReport.nodeHits || next.labelReport.edgeHits > old.labelReport.edgeHits || next.labelReport.labelHits > old.labelReport.labelHits || next.labelReport.stolen > old.labelReport.stolen || next.labelReport.ambiguous > old.labelReport.ambiguous || next.geometry.edges.some((a, i) => next.geometry.edges.slice(i + 1).some((b, j) => sharedPair(a, b) > sharedPair(old.geometry.edges[i], old.geometry.edges[i + 1 + j]) + 0.01)) || next.geometry.width * next.geometry.height > old.geometry.width * old.geometry.height * 1.15) continue;
+      if (rawHits(next.geometry.edges).length >= rawHits(old.geometry.edges).length || !noNewInterference(old, next) || next.geometry.width * next.geometry.height > old.geometry.width * old.geometry.height * 1.15) continue;
       if (compareScore2(layoutScore(next), layoutScore(old)) < 0) solution = candidate;
     }
-    if (solution !== original) solution.adopted.add("local-placement");
+    const mirrored = faceMessagePartners(normalized, solution.placement, solution.selected.geometry);
+    if (mirrored) {
+      const candidate = solvePlacement(mirrored);
+      const old = solution.selected, next = candidate.selected;
+      if (!next.violations.length && noNewInterference(old, next) && rawHits(next.geometry.edges).length < rawHits(old.geometry.edges).length && compareScore2(layoutScore(next), layoutScore(old)) < 0) solution = candidate;
+    }
+    const centered = centerBranchRuns(normalized, solution.placement);
+    if (centered) {
+      const candidate = solvePlacement(centered);
+      const old = solution.selected, next = candidate.selected;
+      if (!next.violations.length && noNewInterference(old, next) && rawHits(next.geometry.edges).length <= rawHits(old.geometry.edges).length && next.geometry.width * next.geometry.height <= old.geometry.width * old.geometry.height && compareScore2(layoutScore(next), layoutScore(old)) < 0) solution = candidate;
+    }
+    if (solution !== original && rawHits(solution.selected.geometry.edges).length < rawHits(original.selected.geometry.edges).length) solution.adopted.add("local-placement");
+    const tryAlignment = (aligned, requireFewerTurns = true) => {
+      if (!aligned) return;
+      const candidate = solvePlacement(aligned);
+      const old = solution.selected, next = candidate.selected;
+      if (!next.violations.length && next.geometry.height <= old.geometry.height && next.geometry.width <= old.geometry.width && rawHits(next.geometry.edges).length <= rawHits(old.geometry.edges).length && noNewInterference(old, next) && shorterRuns(old.geometry, next.geometry, requireFewerTurns)) {
+        if (solution.adopted.has("local-placement")) candidate.adopted.add("local-placement");
+        solution = candidate;
+      }
+    };
+    if (opts.style === "jis") {
+      tryAlignment(alignHandoffs(normalized, solution.placement, "jis"));
+      tryAlignment(alignHandoffs(normalized, solution.placement, "decisions"));
+      tryAlignment(alignJisBranchEnds(normalized, solution.placement));
+    } else {
+      tryAlignment(alignHandoffs(normalized, solution.placement, "joins"));
+      if (normalized.pools.length > 1) tryAlignment(compactEmptyColumns(solution.placement), false);
+    }
+    if (!vertical) {
+      const old = solution.selected;
+      const budget = diagnosePageBudget(old.geometry).metrics;
+      if (old.geometry.width > 3 * old.geometry.height && budget.timeScreens > 1.25) {
+        const trial = solvePlacement(solution.placement, true);
+        const next = trial.selected;
+        if (!next.violations.length && diagnosePageBudget(next.geometry).metrics.fitFont > budget.fitFont && next.geometry.height <= old.geometry.height * 1.15 && noNewInterference(old, next) && rawHits(next.geometry.edges).length <= rawHits(old.geometry.edges).length && (shorterRuns(old.geometry, next.geometry, false) || directReflow(old.geometry, next.geometry))) {
+          if (solution.adopted.has("local-placement")) trial.adopted.add("local-placement");
+          solution = trial;
+        }
+      }
+    }
   }
   const { selected, adopted } = solution;
   const geometry = selected.geometry;
+  if (clearMessageCaptions(geometry)) Object.assign(selected.labelReport, inspectEdgeLabels(geometry));
   if (adopted.has("local-placement")) {
     diags.push({ level: "info", code: "N-438", message: "\u6B8B\u5B58\u4EA4\u5DEE\u306E\u5468\u8FBA\u914D\u7F6E\u3092\u518D\u8A55\u4FA1\u3057\u3001\u901A\u8DEF\u30FB\u30DD\u30FC\u30C8\u30FB\u30E9\u30D9\u30EB\u3092\u518D\u751F\u6210" });
   }
@@ -7529,7 +8705,7 @@ function compile(source, opts = {}) {
     throw new CompileError(diags);
   }
   return {
-    svg: renderSvg(geometry, opts.version),
+    svg: renderSvg(geometry, opts.version, opts.style),
     geometry,
     normalized,
     diagnostics: diags,
@@ -7540,6 +8716,8 @@ function layoutScore(candidate) {
   const { geometry, violations, labelReport } = candidate;
   let sharedGatewayExits = 0;
   let sharedGatewayLength = 0;
+  let hiddenReturns = 0;
+  let hiddenEntries = 0;
   let hops = 0;
   let bends = 0;
   let length = 0;
@@ -7561,8 +8739,11 @@ function layoutScore(candidate) {
   }
   for (const n of geometry.nodes) {
     if (n.kind !== "xor" && n.kind !== "and") continue;
+    const ins = geometry.edges.filter((e) => e.to === n.id && e.kind === "seq");
+    if (geometry.orientation === "horizontal" && n.kind === "xor" && ins.length === 2 && ins.every((e) => !e.isReturn) && sameEntry(ins[0], ins[1])) hiddenEntries++;
+    if (ins.some((a) => a.isReturn && ins.some((b) => !b.isReturn && sameEntry(a, b)))) hiddenReturns++;
     const outs = geometry.edges.filter((e) => e.from === n.id && e.kind === "seq");
-    if (outs.length !== 2) continue;
+    if (outs.length !== 2 && !(outs.length === 3 && outs.every((e) => !e.mainHint && !e.label))) continue;
     for (let i = 0; i < outs.length; i++) for (const other of outs.slice(i + 1)) {
       const edge = outs[i];
       sharedGatewayLength += sharedPair(edge, other);
@@ -7581,6 +8762,8 @@ function layoutScore(candidate) {
     labelReport.stolen,
     labelReport.ambiguous,
     farLabels,
+    hiddenReturns,
+    hiddenEntries,
     visualAppearancePenalty(geometry),
     bends,
     length,
@@ -7608,6 +8791,7 @@ function detailSheet(directory, orientation, version = "dev") {
   if (!detail.complete) throw new Error(`Incomplete source coverage: ${JSON.stringify(detail.missing)}`);
   let y = 0, width = 0;
   const parts = [];
+  const sections = [];
   const diagnostics = [];
   for (const [i, view] of detail.views.entries()) {
     const source = readFileSync(join(directory, view.file), "utf8");
@@ -7617,8 +8801,9 @@ function detailSheet(directory, orientation, version = "dev") {
     diagnostics.push(...r.diagnostics);
     width = Math.max(width, r.geometry.width);
     const parent = detail.views.find((v) => v.id === view.parent);
-    const heading = i ? `${view.label} \u2014 inside ${parent?.label ?? "Whole process"}` : "Whole process";
-    parts.push(`<text x="24" y="${y + 24}" font-size="16">${esc2(heading)}</text>`);
+    const heading2 = i ? `${view.label} \u2014 inside ${parent?.label ?? "Whole process"}` : "Whole process";
+    sections.push({ y, text: heading2, size: 16 }, { y: y + 36, geometry: r.geometry });
+    parts.push(`<text x="24" y="${y + 24}" font-size="16">${esc2(heading2)}</text>`);
     const inner = r.svg.replace("<svg ", `<svg x="0" y="${y + 36}" `).replace(/(?<=\s)id="([^"]+)"/g, `id="scope${i}-$1"`);
     parts.push(inner);
     y += r.geometry.height + 64;
@@ -7626,14 +8811,639 @@ function detailSheet(directory, orientation, version = "dev") {
   for (const item of detail.metadata) {
     const title = `${item.label} \u2014 ${item.kind === "attribute" ? item.name.replace(/^.*}/, "") + " = " + item.value : "Extension details"}`;
     const content = (item.lines ?? []).join("\n");
-    for (const line of [...wrapText(title, 850, 14), ...content.split("\n").flatMap((line2) => wrapText(line2, 850, 14))]) {
-      parts.push(`<text x="24" y="${y + 24}" font-size="14">${esc2(line)}</text>`);
+    for (const line2 of [...wrapText(title, 850, 14), ...content.split("\n").flatMap((line3) => wrapText(line3, 850, 14))]) {
+      sections.push({ y, text: line2, size: 14 });
+      parts.push(`<text x="24" y="${y + 24}" font-size="14">${esc2(line2)}</text>`);
       y += 22;
     }
     y += 24;
     width = Math.max(width, 920);
   }
-  return { svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${y}" viewBox="0 0 ${width} ${y}" font-family="sans-serif"><metadata>${esc2(JSON.stringify(detail))}</metadata><rect width="100%" height="100%" fill="white"/>${parts.join("\n")}</svg>`, diagnostics, width, height: y };
+  return { svg: `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${y}" viewBox="0 0 ${width} ${y}" font-family="sans-serif"><metadata>${esc2(JSON.stringify(detail))}</metadata><rect width="100%" height="100%" fill="white"/>${parts.join("\n")}</svg>`, diagnostics, width, height: y, sections };
+}
+
+// src/zip.mjs
+var CRC_TABLE = new Uint32Array(256);
+for (let index = 0; index < CRC_TABLE.length; index += 1) {
+  let value = index;
+  for (let bit = 0; bit < 8; bit += 1) value = value >>> 1 ^ (value & 1 ? 3988292384 : 0);
+  CRC_TABLE[index] = value >>> 0;
+}
+function crc32(data) {
+  let value = 4294967295;
+  for (const byte of data) value = value >>> 8 ^ CRC_TABLE[(value ^ byte) & 255];
+  return (value ^ 4294967295) >>> 0;
+}
+function validateArchivePath(path) {
+  if (!path || path.startsWith("/") || path.includes("\\") || path.split("/").includes("..")) {
+    throw new Error(`unsafe ZIP path: ${JSON.stringify(path)}`);
+  }
+}
+function createZip(entries) {
+  const sorted = [...entries].sort((left, right) => left.path.localeCompare(right.path));
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+  for (const entry of sorted) {
+    validateArchivePath(entry.path);
+    const name = Buffer.from(entry.path, "utf8");
+    const data = Buffer.isBuffer(entry.data) ? entry.data : Buffer.from(entry.data);
+    const checksum = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(67324752, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(2048, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(33, 12);
+    local.writeUInt32LE(checksum, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    local.writeUInt16LE(0, 28);
+    localParts.push(local, name, data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(33639248, 0);
+    central.writeUInt16LE(788, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(2048, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(33, 14);
+    central.writeUInt32LE(checksum, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    const mode = entry.mode ?? 420;
+    central.writeUInt32LE((32768 | mode) * 65536 >>> 0, 38);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, name);
+    offset += local.length + name.length + data.length;
+  }
+  const centralDirectory = Buffer.concat(centralParts);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(101010256, 0);
+  end.writeUInt16LE(0, 4);
+  end.writeUInt16LE(0, 6);
+  end.writeUInt16LE(sorted.length, 8);
+  end.writeUInt16LE(sorted.length, 10);
+  end.writeUInt32LE(centralDirectory.length, 12);
+  end.writeUInt32LE(offset, 16);
+  end.writeUInt16LE(0, 20);
+  return Buffer.concat([...localParts, centralDirectory, end]);
+}
+
+// src/xlsx-connectors.ts
+var emu = (px) => Math.round(px * 9525);
+function cardinal({ preset, box: { x, y, w, h } }, p, bend) {
+  if (p.x === bend.x) {
+    const bottom = preset === "flowChartDocument" ? h * 20172 / 21600 : h;
+    return { x: x + w / 2, y: bend.y < p.y ? y : y + bottom };
+  }
+  const inset = preset === "flowChartInputOutput" ? w / 10 : 0;
+  return { x: bend.x < p.x ? x + inset : x + w - inset, y: y + h / 2 };
+}
+function alignElbow(e, from, to, obstacles, routes) {
+  if (e.points.length !== 3 || e.fromPool || e.toPool || e.from === e.to) return e;
+  const [a, b, c] = e.points;
+  const start = cardinal(from, a, b), end = cardinal(to, c, b);
+  if (start.x === a.x && start.y === a.y && end.x === c.x && end.y === c.y) return e;
+  const mid = a.x === b.x ? { x: start.x, y: end.y } : { x: end.x, y: start.y };
+  if (e.labelPos || e.label && (a.x === b.x ? start.x !== a.x : start.y !== a.y)) return e;
+  for (const [p, old] of [[start, a], [end, c]]) {
+    if ((mid.x - p.x) * Math.sign(b.x - old.x) + (mid.y - p.y) * Math.sign(b.y - old.y) < 12) return e;
+    if (obstacles.some((box) => segmentLabelHit(p, mid, box))) return e;
+    for (const other of routes) {
+      if (other.id === e.id) continue;
+      for (let i = 1; i < other.points.length; i++) {
+        const u = other.points[i - 1], v = other.points[i];
+        if (segmentLabelHit(p, mid, {
+          x: Math.min(u.x, v.x) - 3,
+          y: Math.min(u.y, v.y) - 3,
+          w: Math.abs(u.x - v.x) + 6,
+          h: Math.abs(u.y - v.y) + 6
+        })) return e;
+      }
+    }
+  }
+  return { ...e, points: [start, mid, end] };
+}
+function site(shape, point, outside) {
+  const side = outside.y < point.y ? 0 : outside.x < point.x ? 1 : outside.y > point.y ? 2 : 3;
+  if (["rect", "diamond", "roundRect", "ellipse", "foldedCorner", "can"].includes(shape.preset)) {
+    const center = cardinal(shape, point, outside);
+    if (Math.hypot(point.x - center.x, point.y - center.y) > 1) {
+      const ports = shape.ports ??= [];
+      const i = ports.findIndex((p) => p.side === side && p.x === point.x && p.y === point.y);
+      const first = shape.preset === "ellipse" ? 8 : shape.preset === "can" ? 5 : 4;
+      if (i >= 0) return first + i;
+      ports.push({ ...point, side });
+      return first + ports.length - 1;
+    }
+  }
+  switch (shape.preset) {
+    case "ellipse":
+      return side * 2;
+    case "can":
+      return [1, 2, 3, 4][side];
+    case "flowChartInputOutput":
+      return [1, 2, 4, 5][side];
+    default:
+      return side;
+  }
+}
+function shapeGeometry({ preset, ports, box }) {
+  if (!ports) return `<a:prstGeom prst="${preset}"><a:avLst/></a:prstGeom>`;
+  const guides = [];
+  const sites = [["hc", "t"], ["l", "vc"], ["hc", "b"], ["r", "vc"]];
+  const angles = [162e5, 108e5, 54e5, 0];
+  const connection = (angle, x, y) => `<a:cxn ang="${angle}"><a:pos x="${x}" y="${y}"/></a:cxn>`;
+  const diagonal = [["il", "it"], ["il", "ib"], ["ir", "ib"], ["ir", "it"]];
+  const topRim = preset === "can" ? connection(54e5, "hc", "rim") : "";
+  const standard = topRim + sites.map(([x, y], i) => {
+    const cardinal2 = connection(angles[i], x, y);
+    if (preset !== "ellipse") return cardinal2;
+    const [dx, dy] = diagonal[i];
+    return cardinal2 + connection((angles[i] + 189e5) % 216e5, dx, dy);
+  }).join("");
+  const extra = ports.map((p, i) => {
+    const guide = (axis, delta, size) => {
+      const name = axis + i;
+      guides.push(`<a:gd name="${name}" fmla="*/ ${axis} ${emu(delta)} ${emu(size)}"/>`);
+      return name;
+    };
+    return connection(angles[p.side], guide("w", p.x - box.x, box.w), guide("h", p.y - box.y, box.h));
+  }).join("");
+  let adjustments = "", handles = "", detail = "", path;
+  let rect = 'l="l" t="t" r="r" b="b"';
+  const move = (x, y) => `<a:moveTo><a:pt x="${x}" y="${y}"/></a:moveTo>`;
+  const line2 = (x, y) => `<a:lnTo><a:pt x="${x}" y="${y}"/></a:lnTo>`;
+  if (preset === "can") {
+    adjustments = '<a:gd name="adj" fmla="val 25000"/>';
+    guides.push('<a:gd name="cap" fmla="*/ ss adj 200000"/><a:gd name="rim" fmla="*/ cap 2 1"/><a:gd name="base" fmla="+- h 0 cap"/>');
+    handles = '<a:ahXY gdRefY="adj" minY="0" maxY="50000"><a:pos x="hc" y="rim"/></a:ahXY>';
+    rect = 'l="l" t="rim" r="r" b="base"';
+    const arc = (start) => `<a:arcTo wR="wd2" hR="cap" stAng="${start}" swAng="10800000"/>`;
+    path = move("l", "cap") + arc(108e5) + line2("r", "base") + arc(0);
+    detail = move("r", "cap") + arc(0);
+  } else if (preset === "ellipse") {
+    guides.push(
+      '<a:gd name="il" fmla="*/ w 14645 100000"/><a:gd name="it" fmla="*/ h 14645 100000"/>',
+      '<a:gd name="ir" fmla="+- w 0 il"/><a:gd name="ib" fmla="+- h 0 it"/>'
+    );
+    rect = 'l="il" t="it" r="ir" b="ib"';
+    path = move("l", "vc") + '<a:arcTo wR="wd2" hR="hd2" stAng="10800000" swAng="10800000"/><a:arcTo wR="wd2" hR="hd2" stAng="0" swAng="10800000"/>';
+  } else if (preset === "foldedCorner") {
+    adjustments = '<a:gd name="adj" fmla="val 16667"/>';
+    guides.push('<a:gd name="fold" fmla="*/ ss adj 100000"/><a:gd name="fx" fmla="+- w 0 fold"/><a:gd name="fy" fmla="+- h 0 fold"/>');
+    handles = '<a:ahXY gdRefX="adj" minX="0" maxX="50000"><a:pos x="fx" y="b"/></a:ahXY>';
+    rect = 'l="l" t="t" r="r" b="fy"';
+    path = move("l", "t") + line2("r", "t") + line2("r", "fy") + line2("fx", "b") + line2("l", "b");
+    detail = move("r", "fy") + line2("fx", "fy") + line2("fx", "b");
+  } else if (preset === "roundRect") {
+    adjustments = '<a:gd name="adj" fmla="val 16667"/>';
+    guides.push(
+      '<a:gd name="radius" fmla="*/ ss adj 100000"/><a:gd name="rx" fmla="+- w 0 radius"/><a:gd name="ry" fmla="+- h 0 radius"/>',
+      '<a:gd name="inset" fmla="*/ radius 29289 100000"/><a:gd name="ir" fmla="+- w 0 inset"/><a:gd name="ib" fmla="+- h 0 inset"/>'
+    );
+    handles = '<a:ahXY gdRefX="adj" minX="0" maxX="50000"><a:pos x="radius" y="t"/></a:ahXY>';
+    rect = 'l="inset" t="inset" r="ir" b="ib"';
+    const arc = (start) => `<a:arcTo wR="radius" hR="radius" stAng="${start}" swAng="5400000"/>`;
+    path = move("l", "radius") + arc(108e5) + line2("rx", "t") + arc(162e5) + line2("r", "ry") + arc(0) + line2("radius", "b") + arc(54e5);
+  } else if (preset === "diamond") {
+    guides.push('<a:gd name="xRight" fmla="*/ w 3 4"/><a:gd name="yBottom" fmla="*/ h 3 4"/>');
+    rect = 'l="wd4" t="hd4" r="xRight" b="yBottom"';
+    path = move("hc", "t") + line2("l", "vc") + line2("hc", "b") + line2("r", "vc");
+  } else {
+    path = move("l", "t") + line2("l", "b") + line2("r", "b") + line2("r", "t");
+  }
+  const lines = detail ? `<a:path fill="none">${detail}</a:path>` : "";
+  return `<a:custGeom><a:avLst>${adjustments}</a:avLst><a:gdLst>${guides.join("")}</a:gdLst><a:ahLst>${handles}</a:ahLst><a:cxnLst>${standard}${extra}</a:cxnLst>
+    <a:rect ${rect}/><a:pathLst><a:path>${path}<a:close/></a:path>${lines}</a:pathLst></a:custGeom>`;
+}
+function connections(points, from, to) {
+  const start = site(from, points[0], points[1]);
+  const end = site(to, points.at(-1), points.at(-2));
+  return `<a:stCxn id="${from.id}" idx="${start}"/><a:endCxn id="${to.id}" idx="${end}"/>`;
+}
+function connectorRoutes(path) {
+  const route2 = presetRoute(path);
+  if (route2) return [route2];
+  const i = Math.floor((path.length - 1) / 2);
+  const a = path[i], b = path[i + 1];
+  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+  if (path.length === 3) {
+    return [...connectorRoutes(path.slice(0, 2)), ...connectorRoutes(path.slice(1))];
+  }
+  return [...connectorRoutes([...path.slice(0, i + 1), mid]), ...connectorRoutes([mid, ...path.slice(i + 1)])];
+}
+function presetRoute(path) {
+  const a = path[0], b = path.at(-1);
+  const dx = b.x - a.x, dy = b.y - a.y;
+  const points = path.length > 2 && path[1].x === a.x ? [a, ...path] : path;
+  const segments = points.length - 1;
+  if (segments > 5 || segments > 1 && (!dx || !dy)) return void 0;
+  const w = Math.abs(dx), h = Math.abs(dy);
+  const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y);
+  const transform = (dx < 0 ? ' flipH="1"' : "") + (dy < 0 ? ' flipV="1"' : "");
+  const preset = segments === 1 ? "straightConnector1" : `bentConnector${segments}`;
+  const guides = [];
+  for (let i = 1; i <= segments - 2; i++) {
+    const p = points[i];
+    const fraction = i % 2 === 1 ? (p.x - a.x) / dx : (p.y - a.y) / dy;
+    const value = Math.round(fraction * 1e5);
+    if (Math.abs(value) > 2147483647) return void 0;
+    guides.push(`<a:gd name="adj${i}" fmla="val ${value}"/>`);
+  }
+  return {
+    points: path,
+    box: { x, y, w, h },
+    transform,
+    geometry: `<a:prstGeom prst="${preset}"><a:avLst>${guides.join("")}</a:avLst></a:prstGeom>`
+  };
+}
+
+// src/xlsx-drawing.ts
+var grid = { columnWidth: 10, digitPx: 9, rowPt: 15 };
+var columnPx = grid.columnWidth * grid.digitPx;
+var rowPx = grid.rowPt * 96 / 72;
+var main = "http://schemas.openxmlformats.org/drawingml/2006/main";
+var sheet = "http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing";
+var ink = "334155";
+var amber = "B45309";
+function escape(s) {
+  return s.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/gu, "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+function fill(color) {
+  return color ? `<a:solidFill><a:srgbClr val="${color}"/></a:solidFill>` : "<a:noFill/>";
+}
+function line(color, width = 1, dash = "solid", ends = "") {
+  return `<a:ln w="${emu(width)}">${fill(color)}<a:prstDash val="${dash}"/>${ends}</a:ln>`;
+}
+function textBody(shape) {
+  if (!shape.text) return "";
+  const size = Math.round((shape.size ?? 14) * 75);
+  const font = `sz="${size}" b="${shape.bold ? 1 : 0}"`;
+  const lines = shape.text.split("\n").map((s) => `<a:p><a:pPr algn="${shape.left ? "l" : "ctr"}"/><a:r><a:rPr ${font}>${fill(shape.color ?? "172033")}<a:latin typeface="Calibri"/><a:ea typeface="Yu Gothic"/></a:rPr><a:t>${escape(s)}</a:t></a:r><a:endParaRPr ${font}/></a:p>`);
+  const inset = emu(shape.textInset ?? 0);
+  return `<xdr:txBody><a:bodyPr vert="${shape.rotate ? "vert270" : "horz"}" wrap="${inset ? "square" : "none"}" lIns="${inset}" tIns="0" rIns="${inset}" bIns="0" anchor="ctr"><a:noAutofit/></a:bodyPr><a:lstStyle/>${lines.join("")}</xdr:txBody>`;
+}
+function anchor(box, yOffset, transform, object) {
+  const x = emu(box.x), y = emu(box.y + yOffset);
+  const pos = `x="${x}" y="${y}"`;
+  const extent = `cx="${emu(box.w)}" cy="${emu(box.h)}"`;
+  const xfrm = `<a:xfrm${transform}><a:off ${pos}/><a:ext ${extent}/></a:xfrm>`;
+  const col = Math.max(0, Math.floor(x / emu(columnPx)));
+  const row = Math.max(0, Math.floor(y / emu(rowPx)));
+  const origin = `<xdr:from><xdr:col>${col}</xdr:col><xdr:colOff>${x - emu(columnPx) * col}</xdr:colOff><xdr:row>${row}</xdr:row><xdr:rowOff>${y - emu(rowPx) * row}</xdr:rowOff></xdr:from>`;
+  return `<xdr:oneCellAnchor>${origin}<xdr:ext ${extent}/>${object(xfrm)}<xdr:clientData/></xdr:oneCellAnchor>`;
+}
+function taskInset(n) {
+  const spare = n.w - measureText(n.label);
+  if (n.labelSide !== "inside" && spare >= 10 && spare < 16) return 1;
+  if (n.labelLines.length !== 2 || spare >= 8 || !/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u.test(n.label)) return 4;
+  const parts = /^(.+[をでにへがとはて])([\p{Script=Han}\p{Script=Katakana}].{2,})$/u.exec(n.label);
+  if (!parts || parts[1].length < parts[2].length) return 4;
+  return Math.max(4, (n.w - measureText(parts[1]) - 7) / 2);
+}
+function nodeShape(n) {
+  const inside2 = n.labelSide === "inside";
+  const shape = {
+    name: `node-${n.id}`,
+    caption: n.label,
+    box: n,
+    background: "FFFFFF",
+    stroke: ink,
+    weight: 1.3,
+    description: [
+      n.label,
+      n.kind,
+      n.subtype,
+      n.loop,
+      n.eventSubTrigger,
+      n.callTaskType,
+      n.eventThrow && "throw",
+      n.collection && "collection",
+      n.compensation && "compensation",
+      n.adhoc && "ad-hoc",
+      n.provisional && "provisional"
+    ].filter(Boolean).join(" / ")
+  };
+  if (n.provisional) {
+    shape.dashed = true;
+    shape.stroke = amber;
+  }
+  if (inside2 || ["task", "note", "group"].includes(n.kind)) shape.text = n.labelLines.join("\n");
+  switch (n.kind) {
+    case "task":
+      shape.text = n.label;
+      shape.textInset = taskInset(n);
+      shape.preset = inside2 ? ["sub", "call"].includes(n.subtype ?? "") ? "flowChartPredefinedProcess" : "rect" : "roundRect";
+      if (n.subtype === "call") shape.weight = 3;
+      if (!inside2) {
+        const markers = [
+          (n.subtype === "sub" || n.subtype === "call" && n.callProcess !== false) && "\u229E",
+          n.loop && { loop: "\u21BB", sequential: "\u2261", parallel: "\u2162" }[n.loop],
+          n.compensation && "\u25C0\u25C0",
+          n.adhoc && "\u223C"
+        ].filter(Boolean);
+        if (markers.length) shape.text += "\n" + markers.join(" ");
+      }
+      break;
+    case "start":
+    case "end":
+    case "mid":
+    case "boundary":
+      shape.preset = inside2 ? "flowChartTerminator" : "ellipse";
+      if (!inside2) {
+        shape.weight = n.kind === "end" ? 3.5 : n.kind === "start" ? 1.3 : 2;
+        if (n.interrupting === false) shape.dashed = true;
+        const symbols = {
+          message: "\u2709",
+          timer: "\u25F7",
+          error: "\u03DF",
+          signal: "\u25B3",
+          terminate: "\u25CF",
+          compensation: "\u25C0\u25C0",
+          conditional: "\u25A4",
+          link: "\u2192",
+          escalation: "\u2303",
+          cancel: "\xD7",
+          multiple: "\u2B20",
+          parallelMultiple: "+"
+        };
+        shape.text = symbols[n.subtype ?? ""];
+        shape.size = n.subtype === "compensation" ? 11 : 17;
+      }
+      break;
+    case "xor":
+    case "and":
+      shape.preset = inside2 && n.kind === "and" ? "rect" : inside2 && isJisConnector(n) ? "ellipse" : "diamond";
+      if (!inside2) {
+        shape.text = n.subtype === "or" ? "\u25CB" : n.subtype === "complex" ? "\u2733" : n.subtype === "event" ? "\u2B20" : n.kind === "and" ? "+" : "\xD7";
+        shape.size = 22;
+        shape.bold = true;
+      }
+      break;
+    case "doc":
+      shape.preset = inside2 ? n.subtype ? "flowChartInputOutput" : "flowChartDocument" : "foldedCorner";
+      break;
+    case "store":
+      shape.preset = "can";
+      break;
+    case "note":
+    case "group":
+      shape.size = 12;
+      shape.dashed = true;
+      break;
+  }
+  return shape;
+}
+function heading(name, box, label, side, pool = false) {
+  const stack = side && /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u.test(label) && Array.from(label).length * 16 <= box.h;
+  return {
+    name,
+    box,
+    caption: label,
+    text: stack ? Array.from(label).join("\n") : label,
+    rotate: side && !stack,
+    size: 12,
+    bold: true,
+    background: pool ? "DCE2E9" : "EDF1F5",
+    stroke: "CBD2DB"
+  };
+}
+function edgeLine(e, first, last) {
+  const head = e.kind === "msg" ? "oval" : e.assocKind === "both" ? "arrow" : e.isConditional ? "diamond" : "none";
+  const tail = e.kind === "seq" ? "triangle" : e.assocKind === "undirected" ? "none" : "arrow";
+  const dash = e.provisional || e.kind === "msg" ? "dash" : e.kind === "assoc" ? "sysDot" : "solid";
+  return line(
+    e.provisional ? amber : e.kind === "msg" ? "236E91" : "475569",
+    e.mainHint ? 2 : 1.3,
+    dash,
+    `<a:headEnd type="${first ? head : "none"}"/><a:tailEnd type="${last ? tail : "none"}"/>`
+  );
+}
+function objectName(key2, id, caption = "") {
+  const label = Array.from(caption.replace(/\s+/g, " ").trim()).slice(0, 36).join("");
+  return escape(`${Array.from(key2).slice(0, 80).join("")} (${id})${label ? " " + label : ""}`);
+}
+function renderDrawing(sections) {
+  let nextId = 2;
+  let right = 0, bottom = 0;
+  const printBoxes = [];
+  const objects = [];
+  for (const section of sections) {
+    let add3 = function(shape) {
+      const id = nextId++, preset = shape.preset ?? "rect";
+      const name = objectName(shape.name, id, shape.caption ?? shape.text);
+      right = Math.max(right, shape.box.x + shape.box.w);
+      bottom = Math.max(bottom, offset + shape.box.y + shape.box.h);
+      const desc = escape(shape.description ?? shape.text ?? "");
+      const endpoint = { id, preset, box: shape.box };
+      if (!/^(band|frame|pool|lane)-/.test(shape.name)) {
+        const { x, y, w, h } = shape.box;
+        printBoxes.push({ x, y: y + offset, w, h });
+      }
+      objects.push(() => anchor(shape.box, offset, "", (xfrm) => `<xdr:sp><xdr:nvSpPr><xdr:cNvPr id="${id}" name="${name}" descr="${desc}"/><xdr:cNvSpPr/></xdr:nvSpPr>
+        <xdr:spPr>${xfrm}${shapeGeometry(endpoint)}${fill(shape.background)}${line(shape.stroke, shape.weight, shape.dashed ? "dash" : "solid")}</xdr:spPr>${textBody(shape)}</xdr:sp>`));
+      return endpoint;
+    }, title2 = function(text2, y, size) {
+      add3({
+        name: "title",
+        text: text2,
+        box: { x: 24, y, w: Math.max(80, measureText(text2, size) * 1.15), h: 24 },
+        size,
+        bold: size >= 16,
+        left: true
+      });
+    };
+    var add2 = add3, title = title2;
+    const offset = section.y;
+    if ("text" in section) {
+      title2(section.text, 12, section.size);
+      continue;
+    }
+    const g = section.geometry;
+    if (g.title) title2(g.title, 30, 16);
+    const vertical = g.orientation === "vertical";
+    const poolSize = g.pools.length ? 34 : 0;
+    const header = (box, size) => vertical ? { ...box, h: size } : { ...box, w: size };
+    const pools = /* @__PURE__ */ new Map(), nodes = /* @__PURE__ */ new Map();
+    const duplicate = /* @__PURE__ */ new Set();
+    for (const p of g.pools) {
+      const lanes = g.lanes.filter((l) => vertical ? l.x >= p.x && l.x < p.x + p.w : l.y >= p.y && l.y < p.y + p.h);
+      if (lanes.some((l) => l.blackbox)) continue;
+      if (lanes.length === 1 && lanes[0].label === p.label) duplicate.add(lanes[0].id);
+      if (g.edges.some((e) => e.fromPool === p.id || e.toPool === p.id)) {
+        pools.set(p.id, add3({ name: `frame-${p.id}`, box: p }));
+      }
+      add3(heading(`pool-${p.id}`, header(p, poolSize), p.label, !vertical, true));
+    }
+    for (const [i, lane] of g.lanes.entries()) {
+      if (lane.blackbox) {
+        pools.set(lane.id, add3(heading(`pool-${lane.id}`, lane, lane.label, vertical, true)));
+        continue;
+      }
+      const box = vertical ? { ...lane, y: lane.y + poolSize, h: lane.h - poolSize } : { ...lane, x: lane.x + poolSize, w: lane.w - poolSize };
+      add3({ name: `band-${lane.id}`, box, background: i % 2 ? "F8FAFC" : void 0, stroke: "CBD2DB" });
+      add3(heading(`lane-${lane.id}`, header(box, g.headerW - poolSize), duplicate.has(lane.id) ? "" : lane.label, !vertical));
+    }
+    for (const n of g.nodes) nodes.set(n.id, add3(nodeShape(n)));
+    const routes = g.edges.slice();
+    const labels = [...g.nodes.map((n) => externalNodeLabel(n)?.box), ...g.edges.map(edgeLabelBox)].filter((b) => !!b);
+    for (const [i, e] of g.edges.entries()) {
+      const from = e.fromPool ? pools.get(e.fromPool) : nodes.get(e.from);
+      const to = e.toPool ? pools.get(e.toPool) : nodes.get(e.to);
+      if (!from || !to || e.points.length < 2) throw new Error(`Missing Excel connection for ${e.id}`);
+      const obstacles = e.points.length === 3 ? [...labels, ...g.nodes.filter((n) => n.id !== e.from && n.id !== e.to)] : [];
+      const aligned = alignElbow(e, from, to, obstacles, routes);
+      for (const p of aligned.points) {
+        right = Math.max(right, p.x);
+        bottom = Math.max(bottom, offset + p.y);
+      }
+      routes[i] = aligned;
+      let source = from;
+      const parts = connectorRoutes(aligned.points);
+      for (const [j, route2] of parts.entries()) {
+        const last = j === parts.length - 1;
+        const end = route2.points.at(-1);
+        const target = last ? to : add3({
+          name: `joint-${e.id}-${j}`,
+          box: { x: end.x - 0.05, y: end.y - 0.05, w: 0.1, h: 0.1 }
+        });
+        const id = nextId++;
+        const name = objectName("edge-" + e.id + (j ? "-part" + (j + 1) : ""), id, e.label);
+        const refs = connections(route2.points, source, target);
+        objects.push(anchor(route2.box, offset, route2.transform, (xfrm) => `<xdr:cxnSp><xdr:nvCxnSpPr><xdr:cNvPr id="${id}" name="${name}" descr="${escape(e.label ?? "")}"/>
+          <xdr:cNvCxnSpPr>${refs}</xdr:cNvCxnSpPr></xdr:nvCxnSpPr>
+          <xdr:spPr>${xfrm}${route2.geometry}<a:noFill/>${edgeLine(e, j === 0, last)}</xdr:spPr></xdr:cxnSp>`));
+        source = target;
+      }
+    }
+    for (const n of g.nodes) {
+      const label = externalNodeLabel(n);
+      if (label) add3({ name: `label-node-${n.id}`, text: n.labelLines.join("\n"), box: label.box, size: 12 });
+    }
+    for (const e of routes) {
+      if (e.isDefault) {
+        const [start, next] = e.points;
+        const dx = next.x - start.x, dy = next.y - start.y;
+        const t = Math.min(0.5, 10 / Math.hypot(dx, dy));
+        add3({
+          name: `default-${e.id}`,
+          box: { x: start.x + dx * t - 6, y: start.y + dy * t - 9, w: 12, h: 18 },
+          text: dx ? "/" : "\uFF3C",
+          size: 14,
+          bold: true
+        });
+      }
+      const box = edgeLabelBox(e);
+      if (box) add3({ name: `label-edge-${e.id}`, text: e.label, box, size: 11 });
+    }
+  }
+  const xml = objects.map((o) => typeof o === "string" ? o : o()).join("\n");
+  return { right, bottom, printBoxes, xml: `<xdr:wsDr xmlns:xdr="${sheet}" xmlns:a="${main}">${xml}</xdr:wsDr>` };
+}
+
+// src/xlsx.ts
+var main2 = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+var rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+var pkg = "http://schemas.openxmlformats.org/package/2006";
+var types = "application/vnd.openxmlformats-officedocument.";
+function relationships(targets) {
+  const links = Object.entries(targets).map(([kind, path], i) => `<Relationship Id="rId${i + 1}" Type="${rel}/${kind}" Target="${path}"/>`);
+  return `<Relationships xmlns="${pkg}/relationships">${links.join("")}</Relationships>`;
+}
+var tileScale = 75;
+function pageBreaks(axis, count, capacity, boxes) {
+  const horizontal = axis === "col";
+  const cell = horizontal ? columnPx : rowPx;
+  const spans = boxes.map((b) => horizontal ? [b.x, b.x + b.w] : [b.y, b.y + b.h]);
+  const breaks = [];
+  let start = 0;
+  while (start + capacity < count && breaks.length < 1026) {
+    const limit = start + capacity;
+    let cut = limit;
+    for (let i = limit; i >= start + capacity * 0.6; i--) {
+      if (!spans.some(([a, b]) => a - 2 < i * cell && i * cell < b + 2)) {
+        cut = i;
+        break;
+      }
+    }
+    breaks.push(`<brk id="${cut}" min="0" max="${horizontal ? 1048575 : 16383}" man="1"/>`);
+    start = cut;
+  }
+  if (!breaks.length) return "";
+  return `<${axis}Breaks count="${breaks.length}" manualBreakCount="${breaks.length}">${breaks.join("")}</${axis}Breaks>`;
+}
+function printLayout(width, height, boxes) {
+  const columns = Math.max(1, Math.ceil(width / columnPx)), rows = Math.max(1, Math.ceil(height / rowPx));
+  if (columns > 16384 || rows > 1048576) throw new Error("Diagram exceeds Excel sheet limits");
+  let last = "";
+  for (let i = columns; i > 0; i = Math.floor((i - 1) / 26)) {
+    last = String.fromCharCode(65 + (i - 1) % 26) + last;
+  }
+  const w = columns * columnPx, h = rows * rowPx;
+  const available = (mm) => mm * 96 / 25.4 - 48;
+  const long = Math.max(w, h), short = Math.min(w, h);
+  const scale = (a, b) => Math.min(available(a) / long, available(b) / short);
+  const paper = scale(297, 210) >= 0.7 ? 9 : 8;
+  const tile = paper === 8 && scale(420, 297) < 0.6;
+  const landscape = w >= h;
+  const scaling = tile ? `scale="${tileScale}"` : 'fitToWidth="1" fitToHeight="1"';
+  const capacity = (mm, cell) => Math.floor(available(mm) * 100 / tileScale / cell);
+  const breaks = tile ? pageBreaks("row", rows, capacity(landscape ? 297 : 420, rowPx), boxes) + pageBreaks("col", columns, capacity(landscape ? 420 : 297, columnPx), boxes) : "";
+  return { last, rows, paper, orientation: landscape ? "landscape" : "portrait", tile, scaling, breaks };
+}
+function renderXlsx(sections, width, height) {
+  const drawing = renderDrawing(sections);
+  const page = printLayout(Math.max(width, drawing.right + 4), Math.max(height, drawing.bottom + 4), drawing.printBoxes);
+  const parts = {
+    "[Content_Types].xml": `<Types xmlns="${pkg}/content-types">
+      <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+      <Default Extension="xml" ContentType="application/xml"/>
+      <Override PartName="/xl/workbook.xml" ContentType="${types}spreadsheetml.sheet.main+xml"/>
+      <Override PartName="/xl/styles.xml" ContentType="${types}spreadsheetml.styles+xml"/>
+      <Override PartName="/xl/worksheets/sheet1.xml" ContentType="${types}spreadsheetml.worksheet+xml"/>
+      <Override PartName="/xl/drawings/drawing1.xml" ContentType="${types}drawing+xml"/>
+    </Types>`,
+    "_rels/.rels": relationships({ officeDocument: "xl/workbook.xml" }),
+    "xl/workbook.xml": `<workbook xmlns="${main2}" xmlns:r="${rel}"><sheets>
+      <sheet name="Process" sheetId="1" r:id="rId1"/>
+    </sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">Process!$A$1:$${page.last}$${page.rows}</definedName></definedNames></workbook>`,
+    "xl/_rels/workbook.xml.rels": relationships({ worksheet: "worksheets/sheet1.xml", styles: "styles.xml" }),
+    "xl/styles.xml": `<styleSheet xmlns="${main2}">
+      <fonts count="1"><font><sz val="12"/><name val="Arial"/></font></fonts>
+      <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+      <borders count="1"><border/></borders>
+      <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+      <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+      <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+    </styleSheet>`,
+    "xl/worksheets/sheet1.xml": `<worksheet xmlns="${main2}" xmlns:r="${rel}">
+      <sheetPr><pageSetUpPr fitToPage="${page.tile ? 0 : 1}"/></sheetPr>
+      <dimension ref="A1:${page.last}${page.rows}"/>
+      <sheetViews><sheetView showGridLines="0" workbookViewId="0"/></sheetViews>
+      <sheetFormatPr defaultColWidth="${grid.columnWidth}" defaultRowHeight="${grid.rowPt}" customHeight="1"/>
+      <sheetData/>
+      <printOptions horizontalCentered="${page.tile ? 0 : 1}"/>
+      <pageMargins left="0.25" right="0.25" top="0.25" bottom="0.25" header="0.1" footer="0.1"/>
+      <pageSetup paperSize="${page.paper}" orientation="${page.orientation}" ${page.scaling} pageOrder="${page.orientation === "landscape" ? "overThenDown" : "downThenOver"}"/>
+      ${page.breaks}
+      <drawing r:id="rId1"/>
+    </worksheet>`,
+    "xl/worksheets/_rels/sheet1.xml.rels": relationships({ drawing: "../drawings/drawing1.xml" }),
+    "xl/drawings/drawing1.xml": drawing.xml
+  };
+  return createZip(Object.entries(parts).map(([path, xml]) => ({
+    path,
+    data: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>${xml}`
+  })));
 }
 
 // src/eval.ts
@@ -7655,27 +9465,32 @@ var CONSULTING_KINDS = /* @__PURE__ */ new Set([
 ]);
 var VIEW_BOUNDARIES = /* @__PURE__ */ new Set(["outcome", "handoff", "subprocess", "trigger", "time", "variant"]);
 var SEMANTIC_INVARIANTS = ["scope/trigger", "participant/lane", "entry/precondition", "exit/continuation", "exception/return/time", "artifact/system/control"];
-function cells(line) {
-  const trimmed = line.trim().replace(/^\|/u, "").replace(/\|$/u, "");
+function cells(line2) {
+  const trimmed = line2.trim().replace(/^\|/u, "").replace(/\|$/u, "");
   return trimmed.split("|").map((cell) => cell.trim());
 }
-function separator(line, columns) {
-  const parts = cells(line);
+function separator(line2, columns) {
+  const parts = cells(line2);
   return parts.length === columns && parts.every((part) => /^:?-{3,}:?$/u.test(part));
 }
 function parseLedger(markdown, consulting = false) {
   const lines = markdown.split(/\r?\n/u);
   const findings = [];
   const headers = consulting ? CONSULTING_HEADERS : HEADERS;
-  let header = -1;
+  const dataLines = [];
+  let found = false;
   for (let i = 0; i + 1 < lines.length; i++) {
     const normalized = cells(lines[i]).map((cell) => cell.toLowerCase());
     if (normalized.join("\0") === headers.join("\0") && separator(lines[i + 1], headers.length)) {
-      header = i;
-      break;
+      found = true;
+      i += 2;
+      while (i < lines.length && lines[i].includes("|")) dataLines.push(i++);
+      i--;
+    } else if (consulting && normalized.join("\0") === HEADERS.join("\0") && separator(lines[i + 1], HEADERS.length)) {
+      findings.push({ level: "error", code: "E-510", message: `Line ${i + 1}: include a source column in every consulting ledger.` });
     }
   }
-  if (header < 0) {
+  if (!found) {
     return {
       rows: [],
       findings: [{
@@ -7686,10 +9501,9 @@ function parseLedger(markdown, consulting = false) {
     };
   }
   const rows = [];
-  for (let i = header + 2; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line.trim().startsWith("|")) break;
-    const parts = cells(line);
+  for (const i of dataLines) {
+    const line2 = lines[i];
+    const parts = cells(line2);
     if (parts.length !== headers.length) {
       findings.push({
         level: "error",
@@ -7717,11 +9531,19 @@ function parseLedger(markdown, consulting = false) {
     }
     if (consulting) {
       const locators = source.split(";").map((value) => value.trim()).filter(Boolean);
-      if (locators.length === 0 || locators.some((value) => !/^[a-z][a-z0-9-]*:.+/u.test(value)) || kind === "conflict" && locators.length < 2) {
+      if (locators.length === 0 || locators.some((value) => !/^[a-z][a-z0-9-]*:\s*\S/u.test(value)) || kind === "conflict" && new Set(locators).size < 2) {
         findings.push({
           level: "error",
           code: "E-515",
           message: `\u30EC\u30D3\u30E5\u30FC\u53F0\u5E33 ${i + 1} \u884C\u76EE\u306E source \u306F\u7A2E\u5225:\u4F4D\u7F6E\u5F62\u5F0F${kind === "conflict" ? "\u30922\u4EF6\u4EE5\u4E0A" : ""}\u3067\u8A18\u9332\u3059\u308B`
+        });
+        continue;
+      }
+      if ((kind === "fact" || kind === "conflict") && new Set(locators.filter((value) => !/^(generated|analysis|compiler|review):/u.test(value))).size < (kind === "fact" ? 1 : 2)) {
+        findings.push({
+          level: "error",
+          code: "E-515",
+          message: `Line ${i + 1}: cite original business sources for ${kind}. Generated diagrams and review records cannot substantiate the claim.`
         });
         continue;
       }
@@ -7764,14 +9586,18 @@ function splitViewRef(ref) {
   return { view: ref.slice(0, index), target: ref.slice(index + 1) };
 }
 function listValue(reason, key2) {
-  const match = new RegExp(`(?:^|;)\\s*${key2}=([^;]+)`, "u").exec(reason);
-  if (!match) return void 0;
-  const value = match[1].trim();
+  const matches2 = [...reason.matchAll(new RegExp(`(?:^|;)\\s*${key2}=([^;]*)`, "gu"))];
+  if (matches2.length !== 1) return void 0;
+  const value = matches2[0][1].trim();
+  if (!value) return void 0;
   if (value === "-" || value === "none") return [];
   return value.split(",").map((item) => item.trim()).filter(Boolean);
 }
 function sameMembers(actual, reported) {
   return [...actual].sort().join("\0") === [...reported].sort().join("\0");
+}
+function reviewHash(content) {
+  return createHash("sha256").update(content).digest("hex");
 }
 function evaluateDelivery(options) {
   const findings = [];
@@ -7814,8 +9640,8 @@ function evaluateDelivery(options) {
     try {
       const svgPath = join2(options.directory, `${basename(name, ".flow")}.svg`);
       const delivered = existsSync(svgPath) ? readFileSync2(svgPath, "utf8") : void 0;
-      const result = compile(source, { strict: true, version: options.version });
-      views.push({ id, file: name, ir: parsed.ir, diagnostics: result.diagnostics, svgHash: createHash("sha256").update(result.svg).digest("hex") });
+      const result = compile(source, { strict: true, version: options.version, style: options.style });
+      views.push({ id, file: name, ir: parsed.ir, diagnostics: result.diagnostics, svgHash: reviewHash(result.svg), flowHash: reviewHash(source) });
       if (delivered === void 0) {
         findings.push({ level: "error", code: "E-500", message: `${name}: \u5BFE\u5FDC\u3059\u308B SVG \u304C\u306A\u3044` });
       } else if (delivered !== result.svg) {
@@ -7846,7 +9672,7 @@ function evaluateDelivery(options) {
       });
       continue;
     }
-    if (row.kind === "unknown-topology" && row.status === "unresolved") {
+    if (row.status === "unresolved" && (row.kind === "unknown-topology" || options.consulting && ["conflict", "assume", "fact", "proposal"].includes(row.kind))) {
       const outside = ref.target === "*" && listValue(row.reason, "scope")?.join() === "outside";
       if (!outside) findings.push({
         level: "error",
@@ -7854,10 +9680,31 @@ function evaluateDelivery(options) {
         message: `${row.viewId}: \u672A\u89E3\u6C7A\u306E\u696D\u52D9\u63A5\u7D9A\u30FB\u540C\u671F\u30FB\u5B8C\u4E86\u6761\u4EF6\u304C\u5BFE\u8C61\u30B9\u30B3\u30FC\u30D7\u306B\u6B8B\u3063\u3066\u3044\u308B\u3002\u6839\u62E0\u3092\u78BA\u8A8D\u3059\u308B\u304B\u3001\u652F\u6301\u3055\u308C\u305F\u9589\u3058\u305F\u7BC4\u56F2\u3078\u7E2E\u5C0F\u3059\u308B`
       });
     }
-    if (ref.target === "*" || /^W-\d+$/u.test(ref.target)) continue;
     const view = byView.get(ref.view);
+    if (options.consulting && (row.status === "?" || row.kind === "assume" && row.status === "modeled")) {
+      const marked = view.ir.nodes.some((n) => n.id === ref.target && n.provisional) || view.ir.edges.some((e) => `${e.from}->${e.to}` === ref.target && e.provisional);
+      if (!marked || row.status !== "?") findings.push({
+        level: "error",
+        code: "E-514",
+        message: `${row.viewId}: use status ? only on a specific provisional node or edge. Mark modeled assumptions this way.`
+      });
+    }
+    if (ref.target === "*") continue;
+    if (/^W-\d+$/u.test(ref.target)) {
+      if (!view.diagnostics.some((d) => d.code === ref.target && d.level === "warning")) {
+        findings.push({ level: "error", code: "E-511", message: `${row.viewId}: warning is absent from the current diagram.` });
+      }
+      continue;
+    }
     const nodeExists = view.ir.nodes.some((node) => node.id === ref.target);
     const edgeExists = view.ir.edges.some((edge) => `${edge.from}->${edge.to}` === ref.target);
+    if (options.consulting && row.status === "excluded" && (nodeExists || edgeExists)) {
+      findings.push({
+        level: "error",
+        code: "E-520",
+        message: `${row.viewId}: excluded work still points at a drawn element. Record the omission at ${view.id}:* and explain its scope.`
+      });
+    }
     if (!nodeExists && !edgeExists) {
       findings.push({
         level: "error",
@@ -7867,14 +9714,15 @@ function evaluateDelivery(options) {
     }
   }
   for (const view of views) {
-    const indexRow = rows.find(
+    const indexes = rows.filter(
       (row) => row.claim === "view-index" && row.kind === "view" && row.viewId === `${view.id}:*`
     );
-    if (!indexRow) {
+    const indexRow = indexes[0];
+    if (indexes.length !== 1 || indexRow?.status !== "modeled") {
       findings.push({
         level: "error",
         code: "E-512",
-        message: `${view.id}: view-index \u884C\u304C\u306A\u3044`
+        message: `${view.id}: expected one modeled view-index row.`
       });
     } else {
       const actualEntries = view.ir.nodes.filter((node) => node.kind === "start").map((node) => node.id);
@@ -7893,26 +9741,35 @@ function evaluateDelivery(options) {
       view.diagnostics.filter((diagnostic) => diagnostic.level === "warning").map((diagnostic) => diagnostic.code)
     )];
     for (const code of warningCodes) {
-      const disposition = rows.find(
+      const dispositions = rows.filter(
         (row) => row.claim === code && row.kind === "diagnostic" && row.viewId === `${view.id}:${code}`
       );
-      if (!disposition) {
+      const subjects = view.diagnostics.filter((d) => d.level === "warning" && d.code === code && d.subject).map((d) => d.subject);
+      if (options.consulting && subjects.length && (subjects.length > 1 || dispositions.some((row) => /(?:^|;)\s*targets=/u.test(row.reason)))) {
+        const reported = dispositions.flatMap((row) => listValue(row.reason, "targets") ?? []);
+        if (!sameMembers(subjects, reported)) findings.push({
+          level: "error",
+          code: "E-513",
+          message: `${view.id}: review each ${code} occurrence and record targets=${subjects.join(",")}.`
+        });
+      }
+      if (!dispositions.length) {
         findings.push({
           level: "error",
           code: "E-513",
           message: `${view.id}: \u5B9F\u969B\u306B\u767A\u751F\u3057\u305F ${code} \u306E\u51E6\u5206\u884C\u304C\u30EC\u30D3\u30E5\u30FC\u53F0\u5E33\u306B\u306A\u3044`
         });
-      } else if (disposition.status === "unresolved" || disposition.status === "?") {
+      } else if (dispositions.some((row) => row.status === "unresolved" || row.status === "?")) {
         findings.push({
           level: "error",
           code: "E-513",
-          message: `${view.id}: ${code} \u304C ${disposition.status} \u306E\u307E\u307E\u3067\u5B8C\u4E86\u6271\u3044\u306B\u3067\u304D\u306A\u3044`
+          message: `${view.id}: ${code} still has an unresolved disposition.`
         });
       }
     }
     for (const node of view.ir.nodes.filter((candidate) => candidate.provisional)) {
       const covered = rows.some(
-        (row) => row.viewId === `${view.id}:${node.id}` && (row.status === "?" || row.status === "unresolved")
+        (row) => row.viewId === `${view.id}:${node.id}` && (row.status === "?" || !options.consulting && row.status === "unresolved")
       );
       if (!covered) {
         findings.push({
@@ -7925,7 +9782,7 @@ function evaluateDelivery(options) {
     for (const edge of view.ir.edges.filter((candidate) => candidate.provisional)) {
       const target = `${edge.from}->${edge.to}`;
       const covered = rows.some(
-        (row) => row.viewId === `${view.id}:${target}` && (row.status === "?" || row.status === "unresolved")
+        (row) => row.viewId === `${view.id}:${target}` && (row.status === "?" || !options.consulting && row.status === "unresolved")
       );
       if (!covered) {
         findings.push({
@@ -8022,31 +9879,78 @@ function evaluateDelivery(options) {
           findings.push({ level: "error", code: "E-501", message: `${child.id}: \u6982\u8981\u56F3 ${parent.id} \u307E\u305F\u306F\u72EC\u7ACB\u30C8\u30EA\u30AC\u30FC\u304B\u3089\u5230\u9054\u3067\u304D\u306A\u3044\u5B50\u30D3\u30E5\u30FC` });
         }
       }
-      const parentPoolLabels = new Set(parent.ir.pools.flatMap((pool) => [pool.id, pool.label]));
-      const parentLaneLabels = new Set(parent.ir.lanes.flatMap((lane) => [lane.id, lane.label]));
-      for (const child of views.filter((view) => view.id !== parent.id)) {
-        for (const pool of child.ir.pools) {
-          if (parentPoolLabels.has(pool.id) || parentPoolLabels.has(pool.label)) continue;
-          if (!parentLaneLabels.has(pool.id) && !parentLaneLabels.has(pool.label)) continue;
+    }
+  }
+  for (const [ownerId, ids] of children) {
+    const owner = byView.get(ownerId);
+    for (const id of ids) {
+      const child = byView.get(id);
+      if (!child) continue;
+      for (const [outer, inner] of [[owner, child], [child, owner]]) {
+        const pools = new Set(outer.ir.pools.flatMap((p) => [p.id, p.label]));
+        const lanes = new Set(outer.ir.lanes.flatMap((l) => [l.id, l.label]));
+        for (const pool of inner.ir.pools) {
+          if (pools.has(pool.id) || pools.has(pool.label)) continue;
+          if (!lanes.has(pool.id) && !lanes.has(pool.label)) continue;
           findings.push({
             level: "warning",
             code: "W-503",
-            message: `${child.id} \u3067\u5916\u90E8\u30D7\u30FC\u30EB\u306E ${pool.id}\u300C${pool.label}\u300D\u304C\u89AA\u3067\u306F\u30EC\u30FC\u30F3\u306B\u306A\u3063\u3066\u3044\u308B`
+            message: `${pool.id} is a pool in ${inner.id} but a lane in ${outer.id}. Verify participant boundaries.`
           });
         }
       }
     }
   }
   if (options.consulting) {
+    const futureViews = /* @__PURE__ */ new Set();
     const evidenceKinds = /* @__PURE__ */ new Set(["fact", "assume", "conflict", "proposal"]);
     for (const view of views) {
       const evidence = rows.filter((row) => evidenceKinds.has(row.kind) && row.viewId.startsWith(`${view.id}:`) && (row.status === "modeled" || row.status === "?"));
+      const targets = new Set(evidence.map((row) => row.viewId.slice(view.id.length + 1)));
+      const plans = rows.filter((row) => row.kind === "view" && row.claim === "view-plan" && row.viewId === `${view.id}:*`);
+      const plan = plans[0];
+      const state = plan && listValue(plan.reason, "state")?.join();
+      if (plans.length > 1 || plan && (plan.status !== "modeled" || state !== "asis" && state !== "tobe")) {
+        findings.push({ level: "error", code: "E-520", message: `${view.id}: use one modeled view-plan with state=asis or state=tobe.` });
+      }
+      if (state === "tobe") futureViews.add(view.id);
+      if (state !== "tobe" && evidence.some((row) => row.kind === "proposal")) {
+        findings.push({ level: "error", code: "E-520", message: `${view.id}: a modeled proposal requires a To-Be view with state=tobe.` });
+      }
+      if (view.diagnostics.some((d) => d.code === "W-220" || d.code === "W-221")) {
+        findings.push({
+          level: "error",
+          code: "E-512",
+          message: `${view.id}: declare the supported start and end explicitly before delivery.`
+        });
+      }
+      for (const edge of view.ir.edges) {
+        const id = `${edge.from}->${edge.to}`;
+        if (edge.kind === "msg" && !targets.has(id)) {
+          findings.push({ level: "error", code: "E-518", message: `${view.id}:${id}: missing evidence for the message exchange.` });
+        }
+      }
       if (evidence.length === 0) findings.push({ level: "error", code: "E-518", message: `${view.id}: \u696D\u52D9\u306E\u6839\u62E0\u884C\u304C\u306A\u3044\u3002\u30D3\u30E5\u30FC\u7BA1\u7406\u884C\u3060\u3051\u3067\u306F\u691C\u8A3C\u3067\u304D\u306A\u3044` });
       for (const node of view.ir.nodes) {
+        const incoming = view.ir.edges.filter((edge) => edge.kind === "seq" && edge.to === node.id);
+        if (node.kind === "end" && !targets.has(node.id) && (!incoming.length || !incoming.every((e) => targets.has(`${e.from}->${node.id}`)))) {
+          findings.push({
+            level: "error",
+            code: "E-518",
+            message: `${view.id}:${node.id}: cite the actual outcome at this end or on every incoming sequence.`
+          });
+        }
+        if (node.kind === "and" && incoming.length > 1 && !targets.has(node.id)) {
+          findings.push({
+            level: "error",
+            code: "E-518",
+            message: `${view.id}:${node.id}: cite why all incoming paths must finish before continuing.`
+          });
+        }
         const branches = view.ir.edges.filter((edge) => edge.kind === "seq" && edge.from === node.id);
         if (branches.length < 2) continue;
         for (const edge of branches) {
-          if (!evidence.some((row) => row.viewId === `${view.id}:${edge.from}->${edge.to}`)) {
+          if (!targets.has(`${edge.from}->${edge.to}`)) {
             findings.push({ level: "error", code: "E-518", message: `${view.id}:${edge.from}->${edge.to}: \u5206\u5C90\u306E\u6839\u62E0\u884C\u304C\u306A\u3044` });
           }
         }
@@ -8056,24 +9960,38 @@ function evaluateDelivery(options) {
       if (reviews.length !== 1 || review?.status !== "modeled" || listValue(review.reason, "semantic")?.join() !== "pass" || listValue(review.reason, "visual")?.join() !== "pass" || listValue(review.reason, "svg-sha256")?.join() !== view.svgHash) {
         findings.push({ level: "error", code: "E-519", message: `${view.id}: \u73FE\u5728\u306E SVG \u306B\u5BFE\u3059\u308B\u610F\u5473\u30FB\u76EE\u8996\u30EC\u30D3\u30E5\u30FC\u304C\u672A\u5B8C\u4E86\u3002delivery-review \u306B semantic=pass; visual=pass; svg-sha256=<\u78BA\u8A8D\u3057\u305FSVG\u306ESHA256> \u3092\u8A18\u9332\u3059\u308B` });
       }
+      if (!review || listValue(review.reason, "flow-sha256")?.join() !== view.flowHash) {
+        findings.push({
+          level: "error",
+          code: "E-521",
+          message: `${view.id}: review the current .flow and its conditions. Record flow-sha256 from --emit-normalized in delivery-review.`
+        });
+      }
     }
     const reviewHeaders = ["child", "invariant", "parent claim", "child evidence", "verdict", "action"];
     const lines = markdown.split(/\r?\n/u);
     const reviewed = /* @__PURE__ */ new Map();
     const tokens = (value) => value.split(/[\s;,]+/u).map((token) => token.replace(/^`|`$/gu, ""));
-    const cites = (value, view) => tokens(value).some((token) => {
-      const ref = splitViewRef(token);
-      return ref?.view === view.id && (ref.target === "*" || view.ir.nodes.some((n) => n.id === ref.target) || view.ir.edges.some((e) => `${e.from}->${e.to}` === ref.target));
-    });
+    const cites = (value, view) => {
+      let found = false;
+      for (const token of tokens(value)) {
+        const ref = splitViewRef(token);
+        if (!ref || !byView.has(ref.view)) continue;
+        const cited = byView.get(ref.view);
+        if (ref.target !== "*" && !cited.ir.nodes.some((n) => n.id === ref.target) && !cited.ir.edges.some((e) => `${e.from}->${e.to}` === ref.target)) return false;
+        if (cited === view) found = true;
+      }
+      return found;
+    };
     for (let i = 0; i + 1 < lines.length; i++) {
       if (cells(lines[i]).map((cell) => cell.toLowerCase()).join("|") !== reviewHeaders.join("|") || !separator(lines[i + 1], 6)) continue;
       i += 2;
-      for (; i < lines.length && lines[i].trim().startsWith("|"); i++) {
+      for (; i < lines.length && lines[i].includes("|"); i++) {
         const parts = cells(lines[i]);
         const [childId, invariant, parentClaim, childEvidence, verdict] = parts;
         const child = byView.get(childId ?? "");
         const owners = views.filter((view) => (children.get(view.id) ?? []).includes(childId ?? "") && cites(parentClaim ?? "", view));
-        const hasSource = tokens(childEvidence ?? "").some((token) => /^[a-z][a-z0-9-]*:.+/u.test(token) && !byView.has(token.split(":")[0]) && !/^(generated|compiler|analysis):/u.test(token));
+        const hasSource = tokens(childEvidence ?? "").some((token) => /^[a-z][a-z0-9-]*:.+/u.test(token) && !byView.has(token.split(":")[0]) && !/^(generated|compiler|analysis|review):/u.test(token));
         if (parts.length !== 6 || parts.some((cell) => !cell) || !child || owners.length !== 1 || !SEMANTIC_INVARIANTS.includes(invariant ?? "") || !cites(childEvidence ?? "", child) || !hasSource || verdict !== "supported") {
           findings.push({ level: "error", code: "E-518", message: `\u610F\u5473\u30EC\u30D3\u30E5\u30FC ${i + 1} \u884C\u76EE\u304C\u672A\u5B8C\u4E86\u307E\u305F\u306F\u53C2\u7167\u4E0D\u6B63\u3002\u89AA\u30FB\u5B50\u306E view:id\u3001\u539F\u8CC7\u6599\u306E\u51FA\u5178\u3001supported \u5224\u5B9A\u3068 action \u304C\u5FC5\u8981` });
           continue;
@@ -8085,6 +10003,11 @@ function evaluateDelivery(options) {
     }
     for (const [owner, ids] of children) for (const child of ids) {
       if (!byView.has(child)) continue;
+      if (!futureViews.has(owner) && futureViews.has(child)) findings.push({
+        level: "error",
+        code: "E-520",
+        message: `${owner} calls a To-Be detail (${child}). Confirm the intended state of both views.`
+      });
       for (const invariant of SEMANTIC_INVARIANTS) {
         if (reviewed.get(`${owner}\0${child}\0${invariant}`) !== 1) findings.push({
           level: "error",
@@ -8130,6 +10053,13 @@ if (args.includes("--version")) {
   print(process.stdout, "0.3.0");
   process.exit(0);
 }
+var jis = args.includes("-jis");
+var bpmn = args.includes("-bpmn");
+if (jis && bpmn) {
+  print(process.stderr, "Choose one diagram style: -bpmn or -jis.");
+  process.exit(2);
+}
+var style = jis ? "jis" : "bpmn";
 if (args[0] === "eval") {
   const valueAfter = (flag) => {
     const index = args.indexOf(flag);
@@ -8140,7 +10070,7 @@ if (args[0] === "eval") {
   const parentId = valueAfter("--parent");
   const consulting = args.includes("--consulting");
   if (!directory || !reportPath) {
-    print(process.stderr, "usage: process-model-generator eval --dir <\u6210\u679C\u7269dir> --report <review.md> [--parent <flow-id>] [--consulting]");
+    print(process.stderr, "usage: process-model-generator eval [-bpmn|-jis] --dir <dir> --report <review.md> [--parent <flow-id>] [--consulting]");
     process.exit(2);
   }
   const result = evaluateDelivery({
@@ -8148,6 +10078,7 @@ if (args[0] === "eval") {
     reportPath,
     parentId,
     consulting,
+    style,
     version: "0.3.0"
   });
   for (const finding of result.findings) {
@@ -8159,25 +10090,31 @@ if (args[0] === "eval") {
   print(process.stderr, `evaluated ${result.flowIds.length} views: ${errors} errors, ${warnings} warnings`);
   process.exit(errors > 0 ? 1 : 0);
 }
-var input = args.find((a) => !a.startsWith("-"));
 var outIdx = args.indexOf("-o");
+var input = args.find((a, i) => !a.startsWith("-") && !(outIdx >= 0 && i === outIdx + 1));
 var output = outIdx >= 0 ? args[outIdx + 1] : void 0;
+var excel = output?.toLowerCase().endsWith(".xlsx");
 var strict = args.includes("--strict");
 var emitNormalized = args.includes("--emit-normalized");
 var verticalDefault = args.includes("--vertical");
-if (!input) {
-  print(process.stderr, "usage: process-model-generator <input.flow|input.bpmn> [-o out.svg] [--strict] [--vertical] [--emit-normalized] | process-model-generator eval --dir <dir> --report <review.md> [--parent <flow-id>] [--consulting] | --version");
+if (!input || outIdx >= 0 && (!output || output.startsWith("-"))) {
+  print(process.stderr, "usage: process-model-generator [-bpmn|-jis] <input.flow|input.bpmn> [-o out.svg|out.xlsx] [--strict] [--vertical] [--emit-normalized] | process-model-generator eval [-bpmn|-jis] --dir <dir> --report <review.md> [--parent <flow-id>] [--consulting] | --version");
   process.exit(2);
 }
 try {
   if (input.endsWith(".bpmn")) {
+    if (jis) {
+      print(process.stderr, "JIS style needs a .flow input. Use -bpmn for complete BPMN XML.");
+      process.exit(2);
+    }
     const directory = mkdtempSync(tmpdir() + "/bpmn-detail-");
     try {
       execFileSync("python3", [fileURLToPath(new URL("./bpmn-detail.py", import.meta.url)), input, directory, input]);
       const result2 = detailSheet(directory, verticalDefault ? "vertical" : "horizontal", "0.3.0");
       if (output) {
+        const content = excel ? renderXlsx(result2.sections, result2.width, result2.height) : result2.svg;
         mkdirSync(dirname(output), { recursive: true });
-        writeFileSync(output, result2.svg);
+        writeFileSync(output, content);
       } else print(process.stdout, result2.svg);
       if (emitNormalized) print(process.stderr, readFileSync3(directory + "/detail.json", "utf8"));
       print(process.stderr, `wrote complete detailed sheet (${result2.width}x${result2.height})`);
@@ -8189,6 +10126,7 @@ try {
   const source = readFileSync3(input, "utf8");
   const result = compile(source, {
     strict,
+    style,
     orientation: verticalDefault ? "vertical" : void 0,
     version: "0.3.0"
   });
@@ -8197,6 +10135,7 @@ try {
     print(process.stderr, `${tag} ${d.code} ${d.message}${d.line !== void 0 ? ` (line ${d.line})` : ""}`);
   }
   if (emitNormalized) {
+    print(process.stdout, `flow-sha256=${reviewHash(source)}; svg-sha256=${reviewHash(result.svg)}`);
     const n = result.normalized;
     print(process.stdout, "--- \u6B63\u898F\u5316\u5F8C IR ---");
     for (const node of n.nodes) {
@@ -8208,13 +10147,15 @@ try {
     for (const e of n.edges) {
       print(
         process.stdout,
-        `edge	${e.kind}	${e.from} -> ${e.to}${e.label ? `: ${e.label}` : ""}${e.onSpine ? "	spine" : ""}${e.isReturn ? "	return" : ""}${e.synthetic ? "	synthetic" : ""}`
+        `edge	${e.kind}	${e.from} -> ${e.to}${e.label ? `: ${e.label}` : ""}${e.onSpine ? "	spine" : ""}${e.isReturn ? "	return" : ""}${e.synthetic ? "	synthetic" : ""}${e.provisional ? "	?" : ""}${e.isDefault ? "	default" : ""}` + (e.condition === void 0 ? "" : `	condition=${JSON.stringify(e.condition)}`)
       );
     }
   }
   if (output) {
+    const g = result.geometry;
+    const content = excel ? renderXlsx([{ geometry: g, y: 0 }], g.width, g.height) : result.svg;
     mkdirSync(dirname(output), { recursive: true });
-    writeFileSync(output, result.svg, "utf8");
+    writeFileSync(output, content);
     print(process.stderr, `wrote ${output} (${result.geometry.width}x${result.geometry.height})`);
   } else {
     print(process.stdout, result.svg);

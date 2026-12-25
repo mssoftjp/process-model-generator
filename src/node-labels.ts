@@ -7,7 +7,7 @@ export interface Box { x: number; y: number; w: number; h: number }
 export interface ExternalNodeLabel { box: Box; x: number; anchor: 'start' | 'middle' | 'end' }
 
 export function externalNodeLabel(n: NodeGeom): ExternalNodeLabel | undefined {
-  if (['task', 'note', 'group'].includes(n.kind) || n.labelLines.length === 0) return undefined;
+  if (n.labelSide === 'inside' || ['task', 'note', 'group'].includes(n.kind) || n.labelLines.length === 0) return undefined;
   const w = Math.max(...n.labelLines.map(line => measureText(line, OUT_LABEL_FONT)));
   const h = n.labelLines.length * OUT_LABEL_LINE_H;
   let x: number, y: number, anchor: ExternalNodeLabel['anchor'];
@@ -20,7 +20,7 @@ export function externalNodeLabel(n: NodeGeom): ExternalNodeLabel | undefined {
     y = n.cy + (n.labelShift ?? 0) - h / 2;
     anchor = n.labelSide === 'left' ? 'end' : 'start';
   } else {
-    x = n.cx; y = n.labelSide === 'top' ? n.y - 6 - h : n.y + n.h + 6; anchor = 'middle';
+    x = n.cx + (n.attachedTo ? 0 : n.labelShift ?? 0); y = n.labelSide === 'top' ? n.y - 6 - h : n.y + n.h + 6; anchor = 'middle';
   }
   return { x, anchor, box: { x: x - (anchor === 'end' ? w : anchor === 'middle' ? w / 2 : 0), y, w, h } };
 }

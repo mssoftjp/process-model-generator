@@ -4,7 +4,8 @@
 
 import { hasBottomActivityMarker, hasTopTaskIcon, isAttachedBoundary, isGatewayKind } from './bpmn.ts';
 import { FONT_SIZE, LINE_H, quant, measureText, wrapText } from './metrics.ts';
-import type { NodeCell, NormNode, Orientation } from './types.ts';
+import { jisCell } from './jis-shapes.ts';
+import type { DiagramStyle, NodeCell, NormEdge, NormNode, Orientation } from './types.ts';
 
 export const TASK_MIN_W = 80;
 // 短い工程は80pxまで詰め、外形を最大128px級に抑える。
@@ -61,6 +62,9 @@ export function measureNodes(
   nodes: NormNode[],
   labelCrossMinus = new Set<string>(),
   orientation: Orientation = 'horizontal',
+  style: DiagramStyle = 'bpmn',
+  edges: NormEdge[] = [],
+  compact = false,
 ): Map<string, NodeCell> {
   const hanging = new Map<string, Hang>();
   for (const n of nodes) {
@@ -72,9 +76,19 @@ export function measureNodes(
     h.reach = Math.max(h.reach, ext.reach);
     hanging.set(n.attachedTo, h);
   }
+  const outgoing = new Map<string, number>();
+  const incoming = new Map<string, number>();
+  if (style === 'jis') {
+    for (const e of edges) {
+      if (e.kind !== 'seq') continue;
+      outgoing.set(e.from, (outgoing.get(e.from) ?? 0) + 1);
+      incoming.set(e.to, (incoming.get(e.to) ?? 0) + 1);
+    }
+  }
   const cells = new Map<string, NodeCell>();
   for (const n of nodes) {
-    const cell = measureNode(n, labelCrossMinus.has(n.id), orientation, hanging.get(n.id));
+    const cell = (style === 'jis' ? jisCell(n, outgoing.get(n.id) === 1, incoming.get(n.id) ?? 0, compact) : undefined)
+      ?? measureNode(n, labelCrossMinus.has(n.id), orientation, hanging.get(n.id), compact);
     if (isAttachedBoundary(n)) {
       // ラベルは円の横(主軸プラス側): 縦線が円へ真っ直ぐ入るときにラベルを横切らない。
       // 交差軸では Activity の外側へ寄せ、円から出るシーケンスの線(中心線)を避ける
@@ -87,13 +101,30 @@ export function measureNodes(
   return cells;
 }
 
-function measureNode(n: NormNode, labelCrossMinus: boolean, orientation: Orientation, hang?: Hang): NodeCell {
+function measureNode(n: NormNode, labelCrossMinus: boolean, orientation: Orientation, hang?: Hang, compact = false): NodeCell {
   if (n.kind === 'task') {
-    const lines = wrapText(n.label, TASK_MAX_TEXT_W, FONT_SIZE);
+    let lines = wrapText(n.label, TASK_MAX_TEXT_W, FONT_SIZE);
+    // Keep a Japanese object and its particle together instead of leaving
+    // a lone final character. Retain the measured box and its ports.
     const textW = Math.max(0, ...lines.map((l) => measureText(l, FONT_SIZE)));
+    if (lines.length === 2 &&
+        /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u.test(n.label)) {
+      const parts = /^(.{1,5}[をでにへがと])([\p{Script=Han}\p{Script=Katakana}].{1,5})$/u.exec(n.label);
+      if (parts && parts.slice(1).every(s => measureText(s) <= textW)) lines = parts.slice(1);
+    }
+    let boxTextW = textW;
+    // Only split at word boundaries, with enough text on both lines.
+    if (compact && !hang && lines.length === 1 && textW > 64 && /^[a-zA-Z]+(?: [a-zA-Z]+)+$/.test(n.label)) {
+      const wrapped = wrapText(n.label, 64);
+      if (wrapped.length === 2 && wrapped.every(l => measureText(l) >= 24 && measureText(l) <= 72)) {
+        lines = wrapped;
+        boxTextW = Math.max(...lines.map(l => measureText(l)));
+      }
+    }
+    const labelW = Math.max(0, ...lines.map(l => measureText(l)));
     const topPad = hasTopTaskIcon(n) ? 12 : 0;
     const bottomPad = hasBottomActivityMarker(n) ? 14 : 0;
-    const shapeW = quant(Math.max(TASK_MIN_W, textW + TASK_PAD_X * 2));
+    const shapeW = quant(Math.max(TASK_MIN_W, boxTextW + TASK_PAD_X * 2));
     const shapeH = quant(Math.max(TASK_MIN_H, lines.length * LINE_H + TASK_PAD_Y * 2 + topPad + bottomPad));
     let topExt = shapeH / 2;
     let bottomExt = shapeH / 2;
@@ -114,11 +145,30 @@ function measureNode(n: NormNode, labelCrossMinus: boolean, orientation: Orienta
     return {
       id: n.id, shapeW, shapeH,
       topExt, bottomExt, leftExt, rightExt,
-      labelLines: lines, labelW: textW, labelH: lines.length * LINE_H,
+      labelLines: lines, labelW, labelH: lines.length * LINE_H,
     };
   }
   // 外置きラベル（上: ゲートウェイ / 下: イベント）
-  const lines = n.label === '' ? [] : wrapText(n.label, OUT_LABEL_MAX_W, OUT_LABEL_FONT);
+  let lines = n.label === '' ? [] : wrapText(n.label, OUT_LABEL_MAX_W, OUT_LABEL_FONT);
+  // External captions can be wider than the adjacent activities. Preserve
+  // whole words and cap the alternative at two lines, away from boundaries.
+  if (compact && !isAttachedBoundary(n) && (isGatewayKind(n.kind) || n.kind === 'mid' ||
+      n.kind === 'start' || n.kind === 'end') && /^[A-Za-z0-9 ?-]+$/.test(n.label)) {
+    const candidate = wrapText(n.label, TASK_MAX_TEXT_W, OUT_LABEL_FONT);
+    if (candidate.length === 2 && candidate.every(line => measureText(line, OUT_LABEL_FONT) >= 24)) lines = candidate;
+  }
+  // Balance long gateway questions without adding lines or narrowing
+  // unbreakable words. A long first line otherwise widens the entire column.
+  if (isGatewayKind(n.kind) && lines.length > 1 && orientation === 'horizontal') {
+    const target = Math.ceil(measureText(n.label, OUT_LABEL_FONT) / lines.length);
+    for (let limit = target; limit < OUT_LABEL_MAX_W; limit += OUT_LABEL_FONT / 2) {
+      const candidate = wrapText(n.label, limit, OUT_LABEL_FONT);
+      if (candidate.length === lines.length) {
+        lines = candidate;
+        break;
+      }
+    }
+  }
   const labelW = Math.max(0, ...lines.map((l) => measureText(l, OUT_LABEL_FONT)));
   const labelH = lines.length * OUT_LABEL_LINE_H;
 
@@ -138,7 +188,17 @@ function measureNode(n: NormNode, labelCrossMinus: boolean, orientation: Orienta
 
   if (n.kind === 'note') {
     // 注釈: 開き括弧+テキスト。枠なし
-    const noteLines = wrapText(n.label, 140, OUT_LABEL_FONT);
+    let noteLines = wrapText(n.label, 140, OUT_LABEL_FONT);
+    if (orientation === 'horizontal' && noteLines.length > 1 && noteLines.at(-1)!.length === 1 && n.label.includes('、')) {
+      // Keep list items intact when they fit the existing line budget.
+      const grouped: string[] = [];
+      for (const part of n.label.split(/(?<=、)/u)) {
+        const last = grouped.at(-1);
+        if (last && measureText(last + part, OUT_LABEL_FONT) <= 140) grouped[grouped.length - 1] += part;
+        else grouped.push(part);
+      }
+      if (grouped.length === noteLines.length && grouped.every(s => measureText(s, OUT_LABEL_FONT) <= 140)) noteLines = grouped;
+    }
     const w = Math.max(48, 10 + Math.max(0, ...noteLines.map((l) => measureText(l, OUT_LABEL_FONT))));
     const h = Math.max(28, noteLines.length * OUT_LABEL_LINE_H + 8);
     return {

@@ -2,6 +2,7 @@
 // 共有線、密集ポート、外部ラベル貫通、混在入線の交差を起点にする。
 // 全周ポート上の Hanan grid 候補を残し、競合成分を一度に評価する。
 
+import { jisInset } from './jis-shapes.ts';
 import { isEventKind, isGatewayKind } from './bpmn.ts';
 import type { EdgeGeom, Geometry, NodeGeom, Pt } from './types.ts';
 import { segmentInteriorCrossing, simplifyPoints } from './wire.ts';
@@ -99,7 +100,42 @@ function improveDataAssociationsOnce(geometry: Geometry): Geometry {
 export function* connectedRouteCandidates(geometry: Geometry): Generator<Geometry> {
   const eligible = geometry.edges.filter(e => e.kind === 'seq' ||
     (e.kind === 'assoc' && (!e.assocKind || e.assocKind === 'data')));
+  // A document aligned with its reader can use the facing ports instead
+  // of looping back through the reader's incoming sequence corridor.
+  for (const edge of eligible) {
+    if (edge.kind !== 'assoc' || edge.points.length < 4) continue;
+    const a = geometry.nodes.find(n => n.id === edge.from), b = geometry.nodes.find(n => n.id === edge.to);
+    if (!a || !b || a.lane !== b.lane || a.kind !== 'doc' || b.kind !== 'task') continue;
+    const horizontal = a.cy === b.cy;
+    if (!horizontal && a.cx !== b.cx) continue;
+    const points = horizontal
+      ? [sidePort(a, a.cx < b.cx ? 'right' : 'left', a.cy).point, sidePort(b, a.cx < b.cx ? 'left' : 'right', b.cy).point]
+      : [sidePort(a, a.cy < b.cy ? 'bottom' : 'top', a.cx).point, sidePort(b, a.cy < b.cy ? 'top' : 'bottom', b.cx).point];
+    if (Math.abs(points[0]!.x - points[1]!.x) + Math.abs(points[0]!.y - points[1]!.y) < MIN_VISUAL_SEGMENT) continue;
+    yield { ...geometry, edges: geometry.edges.map(e => ({ ...e, points: e === edge ? points : e.points, hops: undefined })) };
+  }
   const hits = rawHits(geometry.edges);
+  // A writer's association may cross its own outgoing sequence immediately
+  // outside the task. Exit toward the record and retain its arrival port.
+  const crossed = new Set(hits.flatMap(h => [h.a, h.b]));
+  for (const edge of eligible) {
+    if (edge.kind !== 'assoc' || !crossed.has(edge.id) || edge.points.length < 4) continue;
+    const writer = geometry.nodes.find(n => n.id === edge.from);
+    const record = geometry.nodes.find(n => n.id === edge.to);
+    if (writer?.kind !== 'task' || (record?.kind !== 'doc' && record?.kind !== 'store')) continue;
+    const end = edge.points.at(-1)!, prev = edge.points.at(-2)!;
+    const across = prev.y === end.y;
+    const side = across ? (end.y < writer.cy ? 'top' : 'bottom') : (end.x < writer.cx ? 'left' : 'right');
+    const start = sidePort(writer, side, across ? writer.cx : writer.cy).point;
+    const bend = across ? { x: start.x, y: end.y } : { x: end.x, y: start.y };
+    if ((across ? (bend.y - start.y) * Math.sign(end.y - writer.cy) :
+      (bend.x - start.x) * Math.sign(end.x - writer.cx)) < MIN_VISUAL_SEGMENT) continue;
+    if ((across ? (end.x - bend.x) * Math.sign(end.x - prev.x) :
+      (end.y - bend.y) * Math.sign(end.y - prev.y)) < MIN_VISUAL_SEGMENT) continue;
+    const points = [start, bend, end];
+    const edges = geometry.edges.map(e => ({ ...e, points: e === edge ? points : e.points, hops: undefined }));
+    if (rawHits(edges).length < hits.length) yield { ...geometry, edges };
+  }
   const labelHits = new Set(inspectNodeLabelRoutes(geometry).map(h => h.edgeId));
   const groups: Array<{ node: NodeGeom; endpoint: 'from' | 'to'; edges: EdgeGeom[] }> = [];
   for (const node of geometry.nodes) {
@@ -410,7 +446,8 @@ function sidePort(node: NodeGeom, side: 'left' | 'right' | 'top' | 'bottom', at:
   // イベントは円: 中心線から外れたポートは外接矩形の辺ではなく円周に置く(O-2)。
   // 接近区間は辺と同じ向き(水平/垂直)のまま、端点だけ円周へ寄せる
   const r = isEventKind(node.kind) ? node.w / 2 : 0;
-  const inset = (off: number) => isGatewayKind(node.kind) ? Math.abs(off)
+  const inset = (off: number) => node.labelSide === 'inside' ? jisInset(node, side, off)
+    : isGatewayKind(node.kind) ? Math.abs(off)
     : (r > 0 ? r - Math.sqrt(Math.max(0, r * r - off * off)) : 0);
   if (side === 'left') {
     const x = node.x + inset(at - node.cy);

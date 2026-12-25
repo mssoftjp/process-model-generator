@@ -120,7 +120,8 @@ t -> e`;
         '|---|---|---|---|---|---|',
         '| view-index | view | generated:flow | sample:* | modeled | entry=s; exits=e |',
         '| Work follows start | fact | test:fixture | sample:t | modeled | Synthetic example |',
-        `| delivery-review | view | test:fixture | sample:* | modeled | semantic=pass; visual=pass; svg-sha256=${hash} |`,
+        '| Work ends | fact | test:fixture | sample:e | modeled | Synthetic outcome |',
+        `| delivery-review | view | test:fixture | sample:* | modeled | semantic=pass; visual=pass; flow-sha256=${createHash('sha256').update(source).digest('hex')}; svg-sha256=${hash} |`,
         '',
       ].join('\n'), 'utf8');
       const result = spawnSync(process.execPath, [BUNDLE, 'eval', '--dir', dir, '--report', report, '--consulting'], {

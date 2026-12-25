@@ -70,6 +70,15 @@ export function parse(source: string): ParseResult {
   };
 
   const inlineLabels = new Map<string, { label: string; line: number }>();
+  const rememberLabel = (id: string, label: string | undefined, line: number) => {
+    if (label === undefined) return;
+    const previous = inlineLabels.get(id);
+    if (previous && previous.label !== label) {
+      diags.push({ level: 'warning', code: 'W-104', line,
+        message: `Conflicting inline labels for ${id} on lines ${previous.line} and ${line}. Declare the node once.` });
+    }
+    inlineLabels.set(id, { label, line });
+  };
   const lines = source.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const lineNo = i + 1;
@@ -122,8 +131,12 @@ export function parse(source: string): ParseResult {
         diags.push({ level: 'error', code: 'E-009', message: 'pool にラベルがない', line: lineNo });
         continue;
       }
-      if (!pools.some((pl) => pl.id === id)) {
+      const previous = pools.find(pl => pl.id === id);
+      if (!previous) {
         pools.push({ id, label, declIndex: declIndex++ });
+      } else if (rest !== id && previous.label !== label) {
+        diags.push({ level: 'warning', code: 'W-106', line: lineNo,
+          message: `Pool ${id} already names [${previous.label}]. Use a separate ID for [${label}].` });
       } else {
         diags.push({ level: 'warning', code: 'W-010', message: `pool ${id} が再宣言。続きとして扱う`, line: lineNo });
       }
@@ -140,7 +153,11 @@ export function parse(source: string): ParseResult {
         continue;
       }
       const key = JSON.stringify([currentPool ?? null, id]);
-      if (laneByKey.has(key)) {
+      const previous = laneByKey.get(key);
+      if (previous && rest !== id && previous.label !== label) {
+        diags.push({ level: 'warning', code: 'W-106', line: lineNo,
+          message: `Lane ${id} already names [${previous.label}]. Use a separate ID for [${label}].` });
+      } else if (previous) {
         diags.push({ level: 'warning', code: 'W-003', message: `lane ${label} が重複宣言。同一レーンに合流`, line: lineNo });
       }
       currentLane = ensureLane(id, label, lineNo).id;
@@ -156,8 +173,8 @@ export function parse(source: string): ParseResult {
       }
       // 辺内ラベル宣言: A[受注] -> B[検品] の形。未宣言ノードの
       // 実体化に使う(レーンは参照解決時に相手側から推定するため出所印つき)
-      if (fromLabel !== undefined) inlineLabels.set(from!, { label: fromLabel, line: lineNo });
-      if (toLabel !== undefined) inlineLabels.set(to!, { label: toLabel, line: lineNo });
+      rememberLabel(from!, fromLabel, lineNo);
+      rememberLabel(to!, toLabel, lineNo);
       const { kind, mainHint, isDefault, returnHint, assocKind } = classifyArrow(arrow!);
       edges.push({
         id: `e${edges.length}_${from}_${to}`,
@@ -220,7 +237,7 @@ export function parse(source: string): ParseResult {
       continue;
     }
 
-    diags.push({ level: 'warning', code: 'W-007', message: `解釈できない行を無視: ${text}`, line: lineNo });
+    diags.push({ level: 'warning', code: 'W-007', message: 'Unrecognized statement. Write one declaration or one edge per line.', line: lineNo });
   }
 
   // 参照解決（C-15: 未宣言ノードの自動実体化）。データ関連の参照先は doc と推定する。
@@ -270,7 +287,7 @@ export function parse(source: string): ParseResult {
   // 宣言済みノードへの辺内ラベルは照合だけ行う
   for (const [ref, inline] of inlineLabels) {
     const n = nodeById.get(ref);
-    if (n && !n.provisional && n.label !== inline.label) {
+    if (n && n.label !== inline.label) {
       diags.push({
         level: 'warning', code: 'W-104', line: inline.line,
         message: `辺内ラベル ${ref}[${inline.label}] は宣言 [${n.label}] と不一致。宣言を優先`,
@@ -388,12 +405,19 @@ export function parse(source: string): ParseResult {
   for (const e of edges) {
     if (!e.label) continue;
     const condition = /^\[if\s+("(?:[^"\\]|\\.)*"|[^\]]+)\]\s*(.*)$/u.exec(e.label);
+    if (/^\[if(?:\s|\]|$)/u.test(e.label) && (!condition || e.kind !== 'seq')) {
+      diags.push({ level: 'warning', code: 'W-317',
+        message: `${e.from} -> ${e.to}: use [if expression] on a sequence flow only.` });
+      continue;
+    }
     if (condition && e.kind === 'seq') {
       e.condition = condition[1]!.trim();
       if (e.condition.startsWith('"')) {
         try { e.condition = JSON.parse(e.condition) as string; }
         catch { diags.push({ level: 'error', code: 'E-209', message: `${e.id}: 条件の引用文字列が不正` }); }
       }
+      if (!e.condition.trim()) diags.push({ level: 'warning', code: 'W-317',
+        message: `${e.from} -> ${e.to}: the condition is empty.` });
       e.label = condition[2]!.trim() || e.condition;
       e.isConditional = !isGatewayKind(nodeById.get(e.from)!.kind);
       continue;
@@ -447,14 +471,22 @@ function uniqueId(base: string, taken: Map<string, unknown>): string {
   return `${base}_${n}`;
 }
 
-/** `#` はラベル `[...]` の外側だけで行コメントを開始する。 */
+// Keep ticket numbers in edge captions. Escape a literal comment marker with a backslash.
 function stripComment(line: string): string {
   let bracketDepth = 0;
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (ch === '[') bracketDepth++;
     else if (ch === ']' && bracketDepth > 0) bracketDepth--;
-    else if (ch === '#' && bracketDepth === 0) return line.slice(0, i);
+    else if (ch === '#' && bracketDepth === 0) {
+      if (i === 0 || !line.slice(0, i).trim()) return line.slice(0, i);
+      if (line[i - 1] === '\\') {
+        line = line.slice(0, i - 1) + line.slice(i);
+        i--;
+      } else if (!/\p{N}/u.test(line[i + 1] ?? '') || !line.slice(0, i).includes(':')) {
+        return line.slice(0, i);
+      }
+    }
   }
   return line;
 }

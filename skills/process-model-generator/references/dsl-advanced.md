@@ -1,5 +1,16 @@
 # Advanced Process Model Generator DSL
 
+## Style and delivery
+
+Use `-bpmn` (default) or `-jis` with a .flow input. For a JIS delivery use `eval -jis --dir ... --report ...` so the same styling and orientation are used when checking the delivered SVG. Keep one style per delivery directory. The library accepts `compile(source, { style: 'jis', strict: true })`. Explicit DSL orientation wins over the style default.
+
+JIS style uses stadiums for terminals, rectangular processes, paired side bars for predefined work, parallel lines for AND, diamonds for decisions, circles for unlabeled exclusive merges, a wave for documents, slanted sides for input/output data and cylinders for stores. Task specializations such as user and service share a process box. Preserve important distinctions in the label. Keep actual data and message relationships distinct from control flow. This business presentation includes swimlanes and association conventions beyond the basic flowchart symbols.
+
+- `E-540`: unsupported JIS mapping. Keep the original model and use BPMN for specialized events, non-exclusive XOR subtypes, transaction or event subprocesses, activity loop markers, compensation, collections and message documents. An explicit sequence loop for rework is supported.
+- `W-541`: message terminal rendered as text. Check the label for the trigger or result.
+- `N-542`: optional lane order comparison. During strict compilation the compiler minimizes the sum of intervening roles over sequence handoffs within each pool of 3 to 16 roles. Ties prefer fewer changes to declaration order. It lays out one alternative using the same normalized model and reports it only when crossings, bends, rounded total wire length and label conflict counts do not increase. It never reorders the supplied lanes. Recompile after editing lane blocks, since declaration order can affect normalization. The preview is a candidate, not a guarantee of globally optimal routing.
+
+
 Read this reference only when the source requires constructs beyond the common subset in `SKILL.md`, when converting BPMN XML, or when a detailed diagnostic must be interpreted.
 
 ## Nodes and markers
@@ -12,6 +23,8 @@ Read this reference only when the source requires constructs beyond the common s
 - Activity markers are `loop`, `parallel`, `sequential`, `compensation`, and `adhoc`; loop and multi-instance cannot coexist. Use `task(sub)` for a collapsed Sub-Process, `task(call)` for a Call Activity of a Process, `task(call,global,user)` (or `manual`, `script`, `rule`) for a typed Global Task, `task(transaction)` for a Transaction, and `task(eventSub,message)` for a collapsed Event Sub-Process. Expanded Sub-Process is unsupported.
 
 ## Edges and coverage
+
+Write a single edge on each line. Declare both endpoints in their owning lanes first. Keep ticket numbers such as `Issue #42` in captions. Escape a literal hash as `\#` in edge text. A hash outside brackets otherwise starts a comment. Prefer standalone comment lines.
 
 - In addition to the common operators, use `-.-` for an undirected association, `..>` for a directed association, and `<..>` for a bidirectional association. Edge text after `:` is a display label. Write `A -> B: [if approved] Send` to declare a condition independently of the display label; omitting `Send` displays the condition. Activity sources receive the conditional diamond; gateway sources retain their normal gateway notation. This also works with `->>` and `=>`. Migration: older activity labels implicitly produced a diamond; they now produce informational `N-208`. Add `[if ...]` only when the source establishes a real condition. BPMN XML conditions retain their existing meaning.
 - A default flow (`->/`) and a main-path hint (`=>`) are different concepts. Do not convert one into the other.
@@ -31,6 +44,12 @@ The converter emits a stable `flow id[title]` using the source collaboration or 
 ## Diagnostics
 
 - Treat semantic warnings as review findings, not permission to invent intent.
+- Strict compilation rejects duplicate flow or orientation directives, invalid orientation, unsupported self-loops and unparsed lines (`E-001`, `E-014`, `E-013`, `E-004`, `E-007`). For rework, show the decision and the actual return destination.
+- `E-102` and `E-103` require a separate node declaration, even when an inline caption is present. `E-104` and `E-106` flag conflicting node, lane or pool labels. Reopen a role by ID or repeat its original name. Non-strict preview can still infer or skip work. Never deliver a preview as verified.
+- `W-238` flags a missing or indistinguishable exclusive outcome. `W-239` checks simple branch paths for a possible duplicate action or a wait for mutually exclusive outcomes. Neither evaluates arbitrary expressions or proves synchronization. `W-240` asks whether different participants really share a data store.
+- `W-241` flags possible gaps or overlaps for two explicit numeric guards comparing the same field in an exclusive decision. It also checks pairs of yen captions and flags three or more simple one-sided bounds on the same field. Check both cutoffs, comparison directions and equality. Adjacent integer bands can be intentional.
+- `W-242` checks a simple Japanese yen question, range captions and numeric guards on a two-way split. It recognizes English or Japanese Yes and No, including a guarded choice with a default alternative. It assumes yen in the expressions. Confirm the unit, tax basis, rounding, compound expressions and multiple bands manually. Neither check executes expressions or establishes the business rule.
+- `E-316` rejects a guard on a default or parallel flow. `E-317` flags a misplaced, empty or malformed `[if ...]`. `E-318` checks event alternatives. For a confirmed race, use `xor(event)` followed by dedicated catches such as `catch(message)` and `catch(timer)`. No reply alone establishes neither a timeout nor rejection.
 - `W-207` reports a message whose endpoint is a gateway or data-like artifact instead of a sending/receiving activity or event. `--strict` promotes it to `E-207`.
 - `W-208` reports a data association whose endpoint is a gateway. Attach it to the activity that reads or writes the data instead. `W-209` reports a Data Object associated across participant pools; keep the payload on Message Flow and declare the receiving participant's controlled document separately. Both remain review warnings because ownership cannot be repaired automatically.
 - `W-220` / `W-221` report synthetic start/end events added because a pool declared none. They remain warnings under `--strict` for compatibility and require an author review before delivery.

@@ -8,6 +8,7 @@
 // 円・菱形のクリップは軸対称なので論理側で行っても実境界に一致する。
 // ラベル位置だけは転置後の実座標で決める(テキストは回転しないため)。
 
+import { jisInset } from './jis-shapes.ts';
 import { isEventKind, isGatewayKind } from './bpmn.ts';
 import { EDGE_FONT_SIZE, measureText } from './metrics.ts';
 import type { Coords } from './coords.ts';
@@ -40,11 +41,11 @@ export function wire(
     // オフセット付きの左右ポートは外接矩形ではなく、実際の円・菱形へ着地させる。
     // P3 の直交方向は保ったまま、端点だけを実境界までクリップする。
     if (!e.fromPool && resolved.length > 1) {
-      resolved[0] = clipToShape(resolved[0]!, co.nodeGeom.get(e.from)!, plan.fromSide);
+      resolved[0] = clipToShape(resolved[0]!, co.nodeGeom.get(e.from)!, plan.fromSide, vertical);
     }
     if (!e.toPool && resolved.length > 1) {
       const last = resolved.length - 1;
-      resolved[last] = clipToShape(resolved[last]!, co.nodeGeom.get(e.to)!, plan.toSide);
+      resolved[last] = clipToShape(resolved[last]!, co.nodeGeom.get(e.to)!, plan.toSide, vertical);
     }
     const logical = simplify(resolved);
     const pts = vertical ? logical.map((p) => ({ x: p.y, y: p.x + titleShift })) : logical;
@@ -65,9 +66,16 @@ export function wire(
   return out;
 }
 
-function clipToShape(p: Pt, n: NodeGeom, side: PortSide): Pt {
+function clipToShape(p: Pt, n: NodeGeom, side: PortSide, vertical: boolean): Pt {
   const dx = p.x - n.cx;
   const dy = p.y - n.cy;
+  if (n.labelSide === 'inside') {
+    const lateral = side === 'left' || side === 'right';
+    const inset = jisInset(n, side, lateral ? dy : dx, vertical);
+    return lateral
+      ? { x: n.cx + (side === 'left' ? -1 : 1) * (n.w / 2 - inset), y: p.y }
+      : { x: p.x, y: n.cy + (side === 'top' ? -1 : 1) * (n.h / 2 - inset) };
+  }
   if (isEventKind(n.kind)) {
     const rx = n.w / 2;
     const ry = n.h / 2;

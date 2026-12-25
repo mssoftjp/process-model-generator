@@ -78,6 +78,7 @@ export function computeCoords(
   cells: Map<string, NodeCell>,
   rp: RoutePlan,
   includeTitle = true,
+  compact = false,
 ): Coords {
   // ---- X: 溝と列を交互に積む ----
   // 列幅は非対称: 右張り出しラベル(ゲートウェイ右上・doc 右下)は右側だけを広げる
@@ -109,7 +110,9 @@ export function computeCoords(
     const t = rp.gutterTracks.get(gi) ?? { exit: 0, entry: 0 };
     const total = t.exit + t.entry;
     const label = rp.gutterLabelNeed.get(gi) ?? 0;
-    const w = quant(Math.max(GUTTER_BASE, total * TRACK_PITCH + 2 * GUTTER_PAD, label + GRID));
+    // Keep the full reserve for tracks, captions and the outside frame.
+    const plain = compact && !total && !label && gi > 0 && gi <= maxCol;
+    const w = plain ? 3 * GRID : quant(Math.max(GUTTER_BASE, total * TRACK_PITCH + 2 * GUTTER_PAD, label + GRID));
     gutterLeft.push(x);
     gutterExit.push(t.exit);
     gutterTotal.push(total);

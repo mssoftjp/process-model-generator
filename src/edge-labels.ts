@@ -2,7 +2,7 @@
 // 経路・ノード・キャンバス寸法は変えず、既存位置が空いていれば動かさない。
 
 import { EDGE_FONT_SIZE, measureText } from './metrics.ts';
-import { nodeObstacles } from './node-labels.ts';
+import { externalNodeLabel, nodeObstacles } from './node-labels.ts';
 import type { Box } from './node-labels.ts';
 export type { Box } from './node-labels.ts';
 import type { EdgeGeom, Geometry, Pt } from './types.ts';
@@ -52,6 +52,18 @@ export function edgeLabelBox(e: EdgeGeom): Box | undefined {
 /** 衝突したラベルだけを、自辺の区間脇にある決定的な候補へ移す。 */
 export function placeEdgeLabels(geometry: Geometry): EdgeLabelReport {
   const obstacles = geometry.nodes.flatMap(nodeObstacles);
+  // Prefer a clean caption on either side of a divider. A divider is a
+  // softer constraint than ownership, obstacle clearance or source distance.
+  const vertical = geometry.orientation === 'vertical';
+  const dividers = [...new Set(geometry.lanes.flatMap(lane => vertical
+    ? [lane.x, lane.x + lane.w] : [lane.y, lane.y + lane.h]))];
+  const onDivider = (box: Box) => {
+    const start = vertical ? box.x : box.y;
+    const end = start + (vertical ? box.w : box.h);
+    return dividers.some(value => start < value + 3 && end > value - 3);
+  };
+  const distanceBand = (e: EdgeGeom, box: Box) =>
+    Math.floor(startDist(e, box) / START_ALONG_BAND) + (onDivider(box) ? 0.5 : 0);
   const placed: Box[] = [];
   const rank = (e: EdgeGeom) => e.kind === 'seq' ? 0 : e.kind === 'assoc' ? 1 : 2;
   const labels = geometry.edges.filter((e) => e.label && e.labelPos)
@@ -65,7 +77,10 @@ export function placeEdgeLabels(geometry: Geometry): EdgeLabelReport {
     const current = edgeLabelBox(e)!;
     const curExternal = externalHits(geometry, e, current, obstacles, placed);
     const curAmb = ambiguity(geometry, e, current);
-    if (curExternal.every((n) => n === 0) && curAmb === 0 && startDist(e, current) <= 160) {
+    // A changed port can leave its old caption below the decision,
+    // far from the new exit even though that spot is still unobstructed.
+    const detached = !vertical && e.kind === 'seq' && ownDist(e, current) > 12;
+    if (!detached && curExternal.every((n) => n === 0) && curAmb === 0 && startDist(e, current) <= 160 && !onDivider(current)) {
       placed.push(current);
       kept++;
       continue;
@@ -81,13 +96,12 @@ export function placeEdgeLabels(geometry: Geometry): EdgeLabelReport {
           if (i === candidate.segment) continue;
           if (intersects(box, segmentBox(e.points[i]!, e.points[i + 1]!), EDGE_CLEARANCE)) ownHits++;
         }
-        const far = startDist(e, box);
         // 所有の曖昧さは他線との交差より先。共有スタブ上で衝突ゼロでも盗まれる配置を捨てる。
         const score: LabelScore = [
           outside, node, labelHit,
           ambiguity(geometry, e, box),
           sequence, other, ownHits,
-          Math.floor(far / START_ALONG_BAND),
+          distanceBand(e, box),
           Math.floor(candidate.along / START_ALONG_BAND),
           candidate.segment,
           candidate.overflow,
@@ -110,7 +124,7 @@ export function placeEdgeLabels(geometry: Geometry): EdgeLabelReport {
       if (intersects(current, segmentBox(e.points[i]!, e.points[i + 1]!), EDGE_CLEARANCE)) curOwnHits++;
     }
     const currentScore = currentLabelScore(
-      curExternal, curAmb, curOwnHits, Math.floor(startDist(e, current) / START_ALONG_BAND),
+      curExternal, curAmb, curOwnHits, detached ? Infinity : distanceBand(e, current),
     );
     if (best && compareScore(best.score, currentScore) < 0) {
       e.labelPos = best.pos;
@@ -208,6 +222,9 @@ function labelCandidates(e: EdgeGeom, width: number, geometry: Geometry, full = 
   const restrictGatewayBranch = !e.isReturn && e.kind === 'seq' && !e.onSpine &&
     (source?.kind === 'xor' || source?.kind === 'and');
   let order = 0;
+  // Some SVG importers ignore textLength. Reserve extra room on the
+  // trailing side of Latin message captions placed left of the wire.
+  const extra = e.kind === 'msg' && /[a-z]/i.test(e.label ?? '') ? Math.ceil(width * 0.2) : 0;
   const hOffsets: Array<[number, number]> = [[6, 0], [2, 1], [20, 2], [34, 3]];
   const vOffsets: Array<[number, number]> = [[8, 0], [2, 1], [22, 2], [36, 3]];
   for (let i = 0; i + 1 < e.points.length; i++) {
@@ -239,7 +256,7 @@ function labelCandidates(e: EdgeGeom, width: number, geometry: Geometry, full = 
             const overflow = Math.max(0, lo - y) + Math.max(0, y + LABEL_H - hi);
             const along = base + Math.abs((y + LABEL_H / 2) - a.y);
             candidates.push({ pos: { x: p.x + offset, y }, segment: i, overflow, offsetRank, order: order++, along });
-            candidates.push({ pos: { x: p.x - offset - width, y }, segment: i, overflow, offsetRank, order: order++, along });
+            candidates.push({ pos: { x: p.x - offset - width - extra, y }, segment: i, overflow, offsetRank, order: order++, along });
           }
         }
       }
@@ -354,9 +371,9 @@ function boxSegDist(box: Box, a: Pt, b: Pt): number {
   return Math.hypot(dx, dy);
 }
 
-function edgeIntersectsBox(edge: EdgeGeom, box: Box): boolean {
+function edgeIntersectsBox(edge: EdgeGeom, box: Box, pad = EDGE_CLEARANCE): boolean {
   for (let i = 0; i + 1 < edge.points.length; i++) {
-    if (intersects(box, segmentBox(edge.points[i]!, edge.points[i + 1]!), EDGE_CLEARANCE)) return true;
+    if (intersects(box, segmentBox(edge.points[i]!, edge.points[i + 1]!), pad)) return true;
   }
   return false;
 }
@@ -368,6 +385,36 @@ function segmentBox(a: Pt, b: Pt): Box {
 function intersects(a: Box, b: Box, pad = 0): boolean {
   return a.x < b.x + b.w + pad && a.x + a.w + pad > b.x &&
     a.y < b.y + b.h + pad && a.y + a.h + pad > b.y;
+}
+
+// Keep centered catch captions legible next to a parallel message.
+// The caption center must stay within the event's projected diameter.
+export function clearMessageCaptions(g: Geometry): boolean {
+  const messages = g.edges.filter(e => e.kind === 'msg');
+  if (!messages.length) return false;
+  let changed = false;
+  for (const n of g.nodes) {
+    if (n.kind !== 'mid' || n.attachedTo || n.labelShift) continue;
+    const box = externalNodeLabel(n)?.box;
+    if (!box || !messages.some(e => edgeIntersectsBox(e, box, 8))) continue;
+    const lane = g.lanes.find(l => l.id === n.lane)!;
+    const vertical = g.orientation === 'vertical';
+    const obstacles = g.nodes.filter(other => other !== n).flatMap(nodeObstacles);
+    for (const labelShift of [8, -8, 12, -12]) {
+      const next = externalNodeLabel({ ...n, labelShift })!.box;
+      if (next.x < lane.x + (vertical ? 0 : g.headerW) + 4 || next.x + next.w > lane.x + lane.w - 4 ||
+          next.y < lane.y + (vertical ? g.headerW : 0) + 4 || next.y + next.h > lane.y + lane.h - 4 ||
+          obstacles.some(obstacle => intersects(next, obstacle, 6))) continue;
+      if (g.edges.some(e => {
+        const label = edgeLabelBox(e);
+        return (label && intersects(next, label, 6)) || edgeIntersectsBox(e, next, e.kind === 'msg' ? 10 : 4);
+      })) continue;
+      n.labelShift = labelShift;
+      changed = true;
+      break;
+    }
+  }
+  return changed;
 }
 
 function compareScore(a: number[], b: number[]): number {

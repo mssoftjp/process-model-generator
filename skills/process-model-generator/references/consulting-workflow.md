@@ -19,13 +19,19 @@ Verification asks whether the artifacts satisfy the declared contract. Validatio
 
 ## Completion evidence
 
-Every view needs source-bearing business evidence, not just view-index and diagnostic rows. Every diverging sequence branch needs its own evidence row addressed to `view:from->to`. Perform the semantic reconciliation and inspect the actual regenerated SVG before adding a `delivery-review` row to the existing ledger:
+Declare explicit start and end events in each process. The consulting gate rejects synthesized boundaries. Supply source-bearing business evidence in each view. Address every outgoing sequence at a split and every message as `view:from->to` (including a message written with `~>`). Cite each parallel join at its node ID and each end at its ID or on all incoming sequences. A branch that ends directly can support both claims. Use one distinct destination per outcome when the underlying work differs.
+
+For a modeled assumption use `?` in the ledger and on the specific node or edge. A generated diagram, analysis or review is insufficient as a factual source. A conflict needs two distinct business locators. Keep unresolved disagreements and assumptions out of a completed scope. A resolved difference such as policy versus observed practice can be recorded as `conflict` with status `modeled` and an explanation of applicability. Record the source of the selected route.
+
+Perform the semantic reconciliation and inspect the actual regenerated SVG before adding a `delivery-review` row to the existing ledger:
 
 ```markdown
-| delivery-review | view | review:reviewer-and-artifact | payment:* | modeled | semantic=pass; visual=pass; svg-sha256=<64-digit SHA256 of the inspected SVG>; observations=<what was checked> |
+| delivery-review | view | review:reviewer-and-artifact | payment:* | modeled | semantic=pass; visual=pass; flow-sha256=<64-digit SHA256 of the reviewed .flow>; svg-sha256=<64-digit SHA256 of the inspected SVG>; observations=<what was checked> |
 ```
 
-Record concrete observations about responsibility, branch labels, line continuity, and overview/detail readability. Compute the SVG hash with `shasum -a 256 payment.svg` or an equivalent SHA256 tool. Never fill in a passing review merely from compiler metrics. If the model or SVG changes, inspect the new output before updating the record. Missing, failed, or stale review records fail `eval --consulting` with `E-519`; missing business evidence or cross-view review fails with `E-518`.
+Use `--strict --emit-normalized -o payment.svg` when compiling. Compare the normalized conditions and destinations with the sources, including any inserted joins. Inspect the SVG for responsibility, branch labels, line continuity and readability. Only then copy the two hashes from that run into the row and record concrete observations. Never infer a pass from compiler metrics. Repeat the review after edits, including edits invisible in the SVG.
+
+In `eval --consulting`, a missing, failed or stale SVG review gives `E-519`. The source hash is required for every view, including JIS activities whose subtype may be invisible (`E-521`). It covers the entire UTF-8 file including comments and line endings. Recheck older deliveries before adding it. Missing business evidence or cross-view review gives `E-518`.
 
 A passing scoped review can retain explicitly excluded or safely isolated unknowns. It does not resolve them or authorize an end-to-end claim. Report the supported boundary and remaining unknowns alongside the result. Mechanical success means the recorded review contract is satisfied; the reviewer remains responsible for the judgments.
 
@@ -57,7 +63,13 @@ Use these evidence kinds where applicable:
 - `proposal`: intended-state or improvement idea, kept outside an As-Is fact path.
 - `view` and `diagnostic`: the existing view-index and compiler-disposition rows.
 
+Every matching ledger table in the report is checked. Keep one current `view-index`, at most one `view-plan` and one `delivery-review` per view. Give each field once per row. Keep superseded review rows outside the live ledger. A modeled proposal needs a separate view with `view-plan` and `state=tobe`, even for a single view. Mark a future idea excluded in an As-Is ledger.
+
 The consulting gate accepts only these kinds. This keeps assumptions and proposals from being hidden under improvised labels.
+
+Point excluded business claims at `view:*` and explain what was omitted. Reserve `?` for a specific provisional element. An unresolved wording issue cannot justify a provisional route. Keep As-Is subprocesses in the same state as their parent. Check every cited ID in the cross-view review, including additional IDs in the same cell.
+
+When `W-105`, `W-236`, `W-238`, `W-241` or `W-242` occurs more than once, list every affected node or edge once across its disposition rows, e.g. `targets=notify->client,ask->supplier`. Explain the decision for each. A changed target list must be reconciled before delivery.
 
 For `view` rows use a source such as `generated:flow`; for warning dispositions use `compiler:W-107`. Keep every final `unknown-topology` visible as `unresolved` if the user cannot answer; if answered, change it to the supported kind rather than calling the unknown modeled. Its reason must record one question disposition: `asked=user-question:<id>`, `asked=unavailable:<locator>`, or `asked=no-channel`. The ledger proves traceability only when `view:id` names a real node, edge, warning, or whole view.
 
@@ -71,11 +83,23 @@ Ask when an in-scope unknown could change any of the following:
 - whether an artifact is a precondition or only a record;
 - materially different variant or exception outcome.
 
-Group known blockers into one short round. Before Architecture or Synthesize, classify each in-scope `unknown-topology` as either needed to close the requested scope or safely isolatable. If any required unknown remains, stop and ask that round; do not author `.flow`, compile, or create final artifacts in the same response. Resume after the user answers or explicitly says the information is unavailable. A request for final artifacts does not waive this stop. Isolatable unknowns may be omitted from a closed fragment and reported as unresolved; never model them as determined branches. For each question, state the two likely modeling consequences, such as “A: wait for supplier reply before deciding / B: decide internally without a reply.” Do not ask for cosmetic labels that can safely remain provisional. Do not impose an arbitrary question count.
+Use a recent example to distinguish competing accounts. Ask one short round in the user's language. State the business consequence of each answer, allow other answers and leave harmless wording for later. Avoid interviewing the user again about facts already in the brief.
 
-If an answer is unavailable, model only the largest closed fragment supported by evidence, add the unknown to the ledger, and say what was omitted. Never turn silence into a sequence edge, gateway, or comprehensive end-to-end claim. Ask again only when a new answer exposes a new topology-changing blocker.
+- **Requested full reconstruction.** Ask before drawing when the missing answer changes a required path. If the answer is unavailable, narrow to a closed fragment. If none exists, return the brief and the first question that unlocks progress.
+- **Explicit meeting draft or partial result.** In the same response, give the questions and any useful, supported closed fragment. Name the last proven milestone in the title and end. Keep missing outcomes visible alongside the diagram. Do not pass the draft as reviewed delivery. A terminal called "unknown" or a speculative arrow to a real activity would still assert an outcome or dependency.
+- **Explicit hypothetical design.** State adopted assumptions in the diagram and ledger. Use provisional marks for inferred elements. Keep actual practice and proposals distinct.
 
-Before delivery, walk every outgoing branch of every diverging gateway, including a branch marked `=>`, and require a supporting ledger row. If no source supports its outcome, make the relation provisional, omit it, or return to the question step.
+### Transfer the interview brief
+
+| Interview evidence | Treatment in the diagram and ledger |
+|---|---|
+| Reported or corroborated | Use `fact` for what the source establishes. Keep role, period, variant and limits of corroboration in the reason. |
+| Conflicting accounts | Record `conflict` with distinct source locators. Check policy versus practice and effective dates. If the route is still disputed, leave it unresolved. |
+| Unknown | Use `unknown-topology` for a change of route, owner, prerequisite or outcome. Use `unknown-label` only for wording. |
+| Assumption or proposal | Keep `assume` and `proposal` separate from evidence for current practice. Identify hypothetical work visibly. |
+| Corrected | Retire the superseded claim. Recheck related handoffs, documents, permissions, decisions and completion even if only a name appeared to change. |
+
+Before delivery, replay the actual cases from the notes. Trace each outgoing branch including `=>`, each wait and join, and each end back to its source. For example, if a manager says "above 100,000" and a manual says "at least 100,000", ask who handled exactly 100,000 under the applicable rule. If the requester asks for a draft now and intake through registration is known, end at "request registered" and identify approval as pending clarification. Do not imply rejection, approval, or payment.
 
 ## Architecture and decomposition
 
@@ -103,6 +127,10 @@ APQC PCF can help name or inventory process areas, but it is a taxonomy of what 
 
 When a manual states one route and interviews describe another, preserve the discrepancy as a finding. An As-Is view follows supported observed practice; a normative or To-Be view is separate. Do not “resolve” the conflict by blending both into one path.
 
+For an existing diagram, trace the affected IDs through the previous ledger to their sources. A public example can establish the example's process only. Check whether the change corrects a past misunderstanding or introduces a new rule. If material, identify the effective date and handling of open cases. Keep the superseded rule in a short change note outside the active table.
+
+For example, changing “at least 100,000” to “over 100,000 including tax” changes the equality case for identical numeric inputs. If the previous tax basis was unknown, other cases may also move. Confirm whether the limit applies per item or per application. Update the question, both guards, outcome labels, relevant parent and detail views and branch evidence together. Check amounts below, at and above the limit, then trace a resubmission crossing it in both directions. Verify which checks run again. Tell the requester what changed, what stayed the same and what is still unknown.
+
 Route requested changes to the earliest owning state:
 
 - wrong scope or outcome → Frame;
@@ -112,7 +140,7 @@ Route requested changes to the earliest owning state:
 - compiler, ledger, or rendering failure → Verify and render;
 - business rejection → Validate and revise, then return to the relevant owner.
 
-Never hand-edit generated SVG coordinates. Change the evidence interpretation or `.flow`, regenerate, rerun `eval --consulting`, and visually inspect the new SVG.
+Never hand-edit generated SVG coordinates. Change the evidence interpretation or `.flow`, regenerate, inspect the new SVG, update the review and rerun `eval --consulting`.
 
 ## Sources behind this workflow
 

@@ -11,13 +11,14 @@
     "business-process",
     "workflow",
     "diagramming",
-    "interviews"
+    "interviews",
+    "xlsx"
   ],
   "skills": "./skills/",
   "interface": {
     "displayName": "Process Model Generator",
     "shortDescription": "Interview for business evidence and model workflows",
-    "longDescription": "Prepare and guide business interviews for documentation, handover, system replacement, or improvement. Translate supported evidence, .flow files, and BPMN XML into semantically grounded workflows and validated SVG diagrams with a separate modeling skill.",
+    "longDescription": "Prepare and guide business interviews for documentation, handover, system replacement, or improvement. Translate supported evidence, .flow files, and BPMN XML into BPMN or JIS-style workflows as SVG or editable Excel diagrams.",
     "developerName": "Musashino Software",
     "category": "Productivity",
     "capabilities": [

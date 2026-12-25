@@ -16,6 +16,7 @@
 //   O-10 隣接プール間メッセージの幹線はプール間回廊を通る(横図=水平走行/縦図=垂直走行)
 //   O-11 同じノードのメッセージ入口と出口は同一点を共有しない
 
+import { jisInset } from './jis-shapes.ts';
 import { isAttachedBoundary, isEventKind, isGatewayKind } from './bpmn.ts';
 import { buildPoolIndex } from './pools.ts';
 import { inspectNodeLabelRoutes } from './node-labels.ts';
@@ -245,6 +246,20 @@ const fmt = (p: Pt) => `(${Math.round(p.x)},${Math.round(p.y)})`;
 const samePoint = (a: Pt, b: Pt) => Math.abs(a.x - b.x) < EPS && Math.abs(a.y - b.y) < EPS;
 
 function checkEndpoint(out: Diagnostic[], e: EdgeGeom, end: Pt, prev: Pt, n: NodeGeom, which: string): void {
+  if (n.labelSide === 'inside') {
+    const lateral = Math.abs(prev.y - end.y) < EPS;
+    const side = lateral ? (prev.x < n.cx ? 'left' : 'right') : (prev.y < n.cy ? 'top' : 'bottom');
+    const off = lateral ? end.y - n.cy : end.x - n.cx;
+    const inset = jisInset(n, side, off);
+    const distance = lateral ? (side === 'left' ? end.x - n.x : n.x + n.w - end.x)
+                             : (side === 'top' ? end.y - n.y : n.y + n.h - end.y);
+    if (Math.abs(off) > (lateral ? n.h : n.w) / 2 + EPS || Math.abs(distance - inset) > EPS) {
+      out.push(viol('O-2', `Edge ${e.id} misses the outline of ${n.id} at ${fmt(end)}`));
+      return;
+    }
+    checkApproach(out, e, end, prev, n, which);
+    return;
+  }
   if (isEventKind(n.kind)) {
     const metric = Math.hypot((end.x - n.cx) / (n.w / 2), (end.y - n.cy) / (n.h / 2));
     if (Math.abs(metric - 1) > EPS / Math.min(n.w / 2, n.h / 2)) {

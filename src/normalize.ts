@@ -313,8 +313,7 @@ const REPEAT_LANE_GAP = 2;
  *   レーン距離 > REPEAT_LANE_GAP で塊を切る。塊が 2 つ以上のときだけ再掲する。
  *   （隣接 2 レーン・数列以内の参照は 1 折れの関連線で十分読める。keihi / ringi-docs で確認）
  * - 最初の塊は元の図形（id を保つ）。以降の塊は `${id}__k` の再掲図形にその塊の関連を付け替える。
- *   どの図形も塊の書き手（無ければ最初の読み手）のレーンに置く。宣言レーンから離れた参照元の
- *   そばへ置くことが再掲の目的であり、元の図形だけを宣言レーンに残すと参照元から遠い図形が残る。
+ *   Keep the original in its declared owner's lane. Copies are local references within one pool.
  * - 再掲図形は synthetic かつ repeatOf を持ち、N-260 で報告する。意味（IR）は一つの文書のまま。
  */
 function repeatDistantDocuments(
@@ -322,13 +321,15 @@ function repeatDistantDocuments(
   allocateNodeId: (base: string) => string, nextDecl: () => number, report: Diagnostic[],
 ): void {
   const laneIndex = new Map(ir.lanes.map((l, i) => [l.id, i]));
+  const { poolOfLane } = buildPoolIndex(ir);
   const col = provisionalColumns(nodes, edges);
   for (const d of [...nodes]) {
     if (d.kind !== 'doc' && d.kind !== 'store') continue;
     const touching = edges.filter((e) => e.from === d.id || e.to === d.id);
     if (touching.some((e) => e.kind !== 'assoc' || e.fromPool || e.toPool)) continue;
     const refs = touching.map((e) => ({ e, p: nodeById.get(e.from === d.id ? e.to : e.from) }));
-    if (refs.length < 2 || refs.some((r) => !r.p || isDocLike(r.p.kind))) continue;
+    if (refs.length < 2 || refs.some((r) => !r.p || isDocLike(r.p.kind) ||
+        poolOfLane(r.p.lane) !== poolOfLane(d.lane))) continue;
     const at = (r: { p?: NormNode }) => col.get(r.p!.id) ?? 0;
     const laneOf = (r: { p?: NormNode }) => laneIndex.get(r.p!.lane) ?? 0;
     refs.sort((a, b) => at(a) - at(b) || a.e.declIndex - b.e.declIndex);
@@ -346,13 +347,12 @@ function repeatDistantDocuments(
       clusters.push([r]);
     }
     if (clusters.length < 2) continue;
+    const primary = Math.max(0, clusters.findIndex(cluster => cluster.some(r => r.p!.lane === d.lane)));
+    let copyIndex = 1;
     clusters.forEach((cluster, i) => {
+      if (i === primary) return;
       const anchor = cluster.find((r) => r.e.to === d.id)?.p ?? cluster[0]!.p!;
-      if (i === 0) {
-        d.lane = anchor.lane;
-        return;
-      }
-      const id = allocateNodeId(`${d.id}__${i + 1}`);
+      const id = allocateNodeId(`${d.id}__${++copyIndex}`);
       const copy: NormNode = {
         ...d, id, lane: anchor.lane, declIndex: nextDecl(), synthetic: true, repeatOf: d.id, onSpine: false,
       };
@@ -525,7 +525,9 @@ function electReturns(nodes: NormNode[], edges: NormEdge[], report: Diagnostic[]
     if (e.isReturn) continue;
     outAdj.get(sourceOf(e.from))?.push(e);
   }
-  const hasIn = new Set(edges.map((e) => e.to));
+  // A message or a document read does not move the start of a process
+  // behind a loop in an earlier-declared lane.
+  const hasIn = new Set(layering.map((e) => e.to));
   const roots = [
     ...nodes.filter((n) => !hasIn.has(n.id)).sort((a, b) => a.declIndex - b.declIndex),
     ...nodes.filter((n) => hasIn.has(n.id)).sort((a, b) => a.declIndex - b.declIndex),

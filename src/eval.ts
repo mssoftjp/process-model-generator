@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { compile, CompileError } from './compile.ts';
 import { parse } from './parse.ts';
-import type { Diagnostic, Ir } from './types.ts';
+import type { Diagnostic, DiagramStyle, Ir } from './types.ts';
 
 export type EvalLevel = 'error' | 'warning' | 'info';
 
@@ -32,6 +32,7 @@ export interface DeliveryEvalOptions {
   reportPath: string;
   parentId?: string;
   version?: string;
+  style?: DiagramStyle;
   consulting?: boolean;
 }
 
@@ -47,6 +48,7 @@ interface View {
   ir: Ir;
   diagnostics: Diagnostic[];
   svgHash: string;
+  flowHash: string;
 }
 
 const HEADERS = ['claim', 'kind', 'view:id', 'status', 'reason'];
@@ -72,15 +74,21 @@ export function parseLedger(markdown: string, consulting = false): { rows: Ledge
   const lines = markdown.split(/\r?\n/u);
   const findings: EvalFinding[] = [];
   const headers = consulting ? CONSULTING_HEADERS : HEADERS;
-  let header = -1;
+  // A correction may be in a later table. Keep original line numbers.
+  const dataLines: number[] = [];
+  let found = false;
   for (let i = 0; i + 1 < lines.length; i++) {
     const normalized = cells(lines[i]!).map((cell) => cell.toLowerCase());
     if (normalized.join('\u0000') === headers.join('\u0000') && separator(lines[i + 1]!, headers.length)) {
-      header = i;
-      break;
+      found = true;
+      i += 2;
+      while (i < lines.length && lines[i]!.includes('|')) dataLines.push(i++);
+      i--;
+    } else if (consulting && normalized.join('\u0000') === HEADERS.join('\u0000') && separator(lines[i + 1]!, HEADERS.length)) {
+      findings.push({ level: 'error', code: 'E-510', message: `Line ${i + 1}: include a source column in every consulting ledger.` });
     }
   }
-  if (header < 0) {
+  if (!found) {
     return {
       rows: [],
       findings: [{
@@ -91,9 +99,8 @@ export function parseLedger(markdown: string, consulting = false): { rows: Ledge
   }
 
   const rows: LedgerRow[] = [];
-  for (let i = header + 2; i < lines.length; i++) {
+  for (const i of dataLines) {
     const line = lines[i]!;
-    if (!line.trim().startsWith('|')) break;
     const parts = cells(line);
     if (parts.length !== headers.length) {
       findings.push({
@@ -121,12 +128,19 @@ export function parseLedger(markdown: string, consulting = false): { rows: Ledge
     }
     if (consulting) {
       const locators = source!.split(';').map((value) => value.trim()).filter(Boolean);
-      if (locators.length === 0 || locators.some((value) => !/^[a-z][a-z0-9-]*:.+/u.test(value)) ||
-          (kind === 'conflict' && locators.length < 2)) {
+      if (locators.length === 0 || locators.some((value) => !/^[a-z][a-z0-9-]*:\s*\S/u.test(value)) ||
+          (kind === 'conflict' && new Set(locators).size < 2)) {
         findings.push({
           level: 'error', code: 'E-515',
           message: `レビュー台帳 ${i + 1} 行目の source は種別:位置形式${kind === 'conflict' ? 'を2件以上' : ''}で記録する`,
         });
+        continue;
+      }
+      if ((kind === 'fact' || kind === 'conflict') &&
+          new Set(locators.filter(value => !/^(generated|analysis|compiler|review):/u.test(value))).size <
+          (kind === 'fact' ? 1 : 2)) {
+        findings.push({ level: 'error', code: 'E-515',
+          message: `Line ${i + 1}: cite original business sources for ${kind}. Generated diagrams and review records cannot substantiate the claim.` });
         continue;
       }
       if (!CONSULTING_KINDS.has(kind)) {
@@ -168,15 +182,20 @@ function splitViewRef(ref: string): { view: string; target: string } | undefined
 }
 
 function listValue(reason: string, key: string): string[] | undefined {
-  const match = new RegExp(`(?:^|;)\\s*${key}=([^;]+)`, 'u').exec(reason);
-  if (!match) return undefined;
-  const value = match[1]!.trim();
+  const matches = [...reason.matchAll(new RegExp(`(?:^|;)\\s*${key}=([^;]*)`, 'gu'))];
+  if (matches.length !== 1) return undefined;
+  const value = matches[0]![1]!.trim();
+  if (!value) return undefined;
   if (value === '-' || value === 'none') return [];
   return value.split(',').map((item) => item.trim()).filter(Boolean);
 }
 
 function sameMembers(actual: string[], reported: string[]): boolean {
   return [...actual].sort().join('\u0000') === [...reported].sort().join('\u0000');
+}
+
+export function reviewHash(content: string): string {
+  return createHash('sha256').update(content).digest('hex');
 }
 
 export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResult {
@@ -222,8 +241,8 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
     try {
       const svgPath = join(options.directory, `${basename(name, '.flow')}.svg`);
       const delivered = existsSync(svgPath) ? readFileSync(svgPath, 'utf8') : undefined;
-      const result = compile(source, { strict: true, version: options.version });
-      views.push({ id, file: name, ir: parsed.ir, diagnostics: result.diagnostics, svgHash: createHash('sha256').update(result.svg).digest('hex') });
+      const result = compile(source, { strict: true, version: options.version, style: options.style });
+      views.push({ id, file: name, ir: parsed.ir, diagnostics: result.diagnostics, svgHash: reviewHash(result.svg), flowHash: reviewHash(source) });
       if (delivered === undefined) {
         findings.push({ level: 'error', code: 'E-500', message: `${name}: 対応する SVG がない` });
       } else if (delivered !== result.svg) {
@@ -253,7 +272,8 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
       });
       continue;
     }
-    if (row.kind === 'unknown-topology' && row.status === 'unresolved') {
+    if (row.status === 'unresolved' && (row.kind === 'unknown-topology' ||
+        options.consulting && ['conflict', 'assume', 'fact', 'proposal'].includes(row.kind))) {
       // 自由文の意味を推測せず、成果物内を指す未確定 topology を合格させない。
       // スコープ外の未知事項は view:* と scope=outside の組で隔離する。
       const outside = ref.target === '*' && listValue(row.reason, 'scope')?.join() === 'outside';
@@ -262,10 +282,28 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
         message: `${row.viewId}: 未解決の業務接続・同期・完了条件が対象スコープに残っている。根拠を確認するか、支持された閉じた範囲へ縮小する`,
       });
     }
-    if (ref.target === '*' || /^W-\d+$/u.test(ref.target)) continue;
     const view = byView.get(ref.view)!;
+    if (options.consulting && (row.status === '?' || (row.kind === 'assume' && row.status === 'modeled'))) {
+      const marked = view.ir.nodes.some(n => n.id === ref.target && n.provisional) ||
+        view.ir.edges.some(e => `${e.from}->${e.to}` === ref.target && e.provisional);
+      if (!marked || row.status !== '?') findings.push({
+        level: 'error', code: 'E-514',
+        message: `${row.viewId}: use status ? only on a specific provisional node or edge. Mark modeled assumptions this way.`,
+      });
+    }
+    if (ref.target === '*') continue;
+    if (/^W-\d+$/u.test(ref.target)) {
+      if (!view.diagnostics.some(d => d.code === ref.target && d.level === 'warning')) {
+        findings.push({ level: 'error', code: 'E-511', message: `${row.viewId}: warning is absent from the current diagram.` });
+      }
+      continue;
+    }
     const nodeExists = view.ir.nodes.some((node) => node.id === ref.target);
     const edgeExists = view.ir.edges.some((edge) => `${edge.from}->${edge.to}` === ref.target);
+    if (options.consulting && row.status === 'excluded' && (nodeExists || edgeExists)) {
+      findings.push({ level: 'error', code: 'E-520',
+        message: `${row.viewId}: excluded work still points at a drawn element. Record the omission at ${view.id}:* and explain its scope.` });
+    }
     if (!nodeExists && !edgeExists) {
       findings.push({
         level: 'error', code: 'E-511',
@@ -275,13 +313,14 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
   }
 
   for (const view of views) {
-    const indexRow = rows.find((row) =>
+    const indexes = rows.filter((row) =>
       row.claim === 'view-index' && row.kind === 'view' && row.viewId === `${view.id}:*`,
     );
-    if (!indexRow) {
+    const indexRow = indexes[0];
+    if (indexes.length !== 1 || indexRow?.status !== 'modeled') {
       findings.push({
         level: 'error', code: 'E-512',
-        message: `${view.id}: view-index 行がない`,
+        message: `${view.id}: expected one modeled view-index row.`,
       });
     } else {
       const actualEntries = view.ir.nodes.filter((node) => node.kind === 'start').map((node) => node.id);
@@ -300,25 +339,32 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
       view.diagnostics.filter((diagnostic) => diagnostic.level === 'warning').map((diagnostic) => diagnostic.code),
     )];
     for (const code of warningCodes) {
-      const disposition = rows.find((row) =>
+      const dispositions = rows.filter((row) =>
         row.claim === code && row.kind === 'diagnostic' && row.viewId === `${view.id}:${code}`,
       );
-      if (!disposition) {
+      const subjects = view.diagnostics.filter(d => d.level === 'warning' && d.code === code && d.subject).map(d => d.subject!);
+      if (options.consulting && subjects.length && (subjects.length > 1 || dispositions.some(row => /(?:^|;)\s*targets=/u.test(row.reason)))) {
+        const reported = dispositions.flatMap(row => listValue(row.reason, 'targets') ?? []);
+        if (!sameMembers(subjects, reported)) findings.push({
+          level: 'error', code: 'E-513', message: `${view.id}: review each ${code} occurrence and record targets=${subjects.join(',')}.`,
+        });
+      }
+      if (!dispositions.length) {
         findings.push({
           level: 'error', code: 'E-513',
           message: `${view.id}: 実際に発生した ${code} の処分行がレビュー台帳にない`,
         });
-      } else if (disposition.status === 'unresolved' || disposition.status === '?') {
+      } else if (dispositions.some(row => row.status === 'unresolved' || row.status === '?')) {
         findings.push({
           level: 'error', code: 'E-513',
-          message: `${view.id}: ${code} が ${disposition.status} のままで完了扱いにできない`,
+          message: `${view.id}: ${code} still has an unresolved disposition.`,
         });
       }
     }
 
     for (const node of view.ir.nodes.filter((candidate) => candidate.provisional)) {
       const covered = rows.some((row) =>
-        row.viewId === `${view.id}:${node.id}` && (row.status === '?' || row.status === 'unresolved'),
+        row.viewId === `${view.id}:${node.id}` && (row.status === '?' || (!options.consulting && row.status === 'unresolved')),
       );
       if (!covered) {
         findings.push({
@@ -330,7 +376,7 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
     for (const edge of view.ir.edges.filter((candidate) => candidate.provisional)) {
       const target = `${edge.from}->${edge.to}`;
       const covered = rows.some((row) =>
-        row.viewId === `${view.id}:${target}` && (row.status === '?' || row.status === 'unresolved'),
+        row.viewId === `${view.id}:${target}` && (row.status === '?' || (!options.consulting && row.status === 'unresolved')),
       );
       if (!covered) {
         findings.push({
@@ -425,31 +471,69 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
           findings.push({ level: 'error', code: 'E-501', message: `${child.id}: 概要図 ${parent.id} または独立トリガーから到達できない子ビュー` });
         }
       }
-      const parentPoolLabels = new Set(parent.ir.pools.flatMap((pool) => [pool.id, pool.label]));
-      const parentLaneLabels = new Set(parent.ir.lanes.flatMap((lane) => [lane.id, lane.label]));
-      for (const child of views.filter((view) => view.id !== parent.id)) {
-        for (const pool of child.ir.pools) {
-          if (parentPoolLabels.has(pool.id) || parentPoolLabels.has(pool.label)) continue;
-          if (!parentLaneLabels.has(pool.id) && !parentLaneLabels.has(pool.label)) continue;
-          findings.push({
-            level: 'warning', code: 'W-503',
-            message: `${child.id} で外部プールの ${pool.id}「${pool.label}」が親ではレーンになっている`,
-          });
+    }
+  }
+
+  for (const [ownerId, ids] of children) {
+    const owner = byView.get(ownerId)!;
+    for (const id of ids) {
+      const child = byView.get(id);
+      if (!child) continue;
+      for (const [outer, inner] of [[owner, child], [child, owner]] as const) {
+        const pools = new Set(outer.ir.pools.flatMap(p => [p.id, p.label]));
+        const lanes = new Set(outer.ir.lanes.flatMap(l => [l.id, l.label]));
+        for (const pool of inner.ir.pools) {
+          if (pools.has(pool.id) || pools.has(pool.label)) continue;
+          if (!lanes.has(pool.id) && !lanes.has(pool.label)) continue;
+          findings.push({ level: 'warning', code: 'W-503',
+            message: `${pool.id} is a pool in ${inner.id} but a lane in ${outer.id}. Verify participant boundaries.` });
         }
       }
     }
   }
 
   if (options.consulting) {
+    const futureViews = new Set<string>();
     const evidenceKinds = new Set(['fact', 'assume', 'conflict', 'proposal']);
     for (const view of views) {
       const evidence = rows.filter(row => evidenceKinds.has(row.kind) && row.viewId.startsWith(`${view.id}:`) && (row.status === 'modeled' || row.status === '?'));
+      const targets = new Set(evidence.map(row => row.viewId.slice(view.id.length + 1)));
+      const plans = rows.filter(row => row.kind === 'view' && row.claim === 'view-plan' && row.viewId === `${view.id}:*`);
+      const plan = plans[0];
+      const state = plan && listValue(plan.reason, 'state')?.join();
+      if (plans.length > 1 || (plan && (plan.status !== 'modeled' || (state !== 'asis' && state !== 'tobe')))) {
+        findings.push({ level: 'error', code: 'E-520', message: `${view.id}: use one modeled view-plan with state=asis or state=tobe.` });
+      }
+      if (state === 'tobe') futureViews.add(view.id);
+      if (state !== 'tobe' && evidence.some(row => row.kind === 'proposal')) {
+        findings.push({ level: 'error', code: 'E-520', message: `${view.id}: a modeled proposal requires a To-Be view with state=tobe.` });
+      }
+      if (view.diagnostics.some(d => d.code === 'W-220' || d.code === 'W-221')) {
+        findings.push({ level: 'error', code: 'E-512',
+          message: `${view.id}: declare the supported start and end explicitly before delivery.` });
+      }
+      for (const edge of view.ir.edges) {
+        const id = `${edge.from}->${edge.to}`;
+        if (edge.kind === 'msg' && !targets.has(id)) {
+          findings.push({ level: 'error', code: 'E-518', message: `${view.id}:${id}: missing evidence for the message exchange.` });
+        }
+      }
       if (evidence.length === 0) findings.push({ level: 'error', code: 'E-518', message: `${view.id}: 業務の根拠行がない。ビュー管理行だけでは検証できない` });
       for (const node of view.ir.nodes) {
+        const incoming = view.ir.edges.filter(edge => edge.kind === 'seq' && edge.to === node.id);
+        if (node.kind === 'end' && !targets.has(node.id) &&
+            (!incoming.length || !incoming.every(e => targets.has(`${e.from}->${node.id}`)))) {
+          findings.push({ level: 'error', code: 'E-518',
+            message: `${view.id}:${node.id}: cite the actual outcome at this end or on every incoming sequence.` });
+        }
+        if (node.kind === 'and' && incoming.length > 1 && !targets.has(node.id)) {
+          findings.push({ level: 'error', code: 'E-518',
+            message: `${view.id}:${node.id}: cite why all incoming paths must finish before continuing.` });
+        }
         const branches = view.ir.edges.filter(edge => edge.kind === 'seq' && edge.from === node.id);
         if (branches.length < 2) continue;
         for (const edge of branches) {
-          if (!evidence.some(row => row.viewId === `${view.id}:${edge.from}->${edge.to}`)) {
+          if (!targets.has(`${edge.from}->${edge.to}`)) {
             findings.push({ level: 'error', code: 'E-518', message: `${view.id}:${edge.from}->${edge.to}: 分岐の根拠行がない` });
           }
         }
@@ -462,6 +546,11 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
           listValue(review.reason, 'svg-sha256')?.join() !== view.svgHash) {
         findings.push({ level: 'error', code: 'E-519', message: `${view.id}: 現在の SVG に対する意味・目視レビューが未完了。delivery-review に semantic=pass; visual=pass; svg-sha256=<確認したSVGのSHA256> を記録する` });
       }
+      // Guards and specialized JIS activities can change without a visible SVG change.
+      if (!review || listValue(review.reason, 'flow-sha256')?.join() !== view.flowHash) {
+        findings.push({ level: 'error', code: 'E-521',
+          message: `${view.id}: review the current .flow and its conditions. Record flow-sha256 from --emit-normalized in delivery-review.` });
+      }
     }
 
     // 意味そのものは推測しない。既存の6項目表の欠落・不合格・参照切れを閉じる。
@@ -469,19 +558,27 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
     const lines = markdown.split(/\r?\n/u);
     const reviewed = new Map<string, number>();
     const tokens = (value: string) => value.split(/[\s;,]+/u).map(token => token.replace(/^`|`$/gu, ''));
-    const cites = (value: string, view: View): boolean => tokens(value).some(token => {
-      const ref = splitViewRef(token);
-      return ref?.view === view.id && (ref.target === '*' || view.ir.nodes.some(n => n.id === ref.target) || view.ir.edges.some(e => `${e.from}->${e.to}` === ref.target));
-    });
+    const cites = (value: string, view: View): boolean => {
+      let found = false;
+      for (const token of tokens(value)) {
+        const ref = splitViewRef(token);
+        if (!ref || !byView.has(ref.view)) continue;
+        const cited = byView.get(ref.view)!;
+        if (ref.target !== '*' && !cited.ir.nodes.some(n => n.id === ref.target) &&
+            !cited.ir.edges.some(e => `${e.from}->${e.to}` === ref.target)) return false;
+        if (cited === view) found = true;
+      }
+      return found;
+    };
     for (let i = 0; i + 1 < lines.length; i++) {
       if (cells(lines[i]!).map(cell => cell.toLowerCase()).join('|') !== reviewHeaders.join('|') || !separator(lines[i + 1]!, 6)) continue;
       i += 2;
-      for (; i < lines.length && lines[i]!.trim().startsWith('|'); i++) {
+      for (; i < lines.length && lines[i]!.includes('|'); i++) {
         const parts = cells(lines[i]!);
         const [childId, invariant, parentClaim, childEvidence, verdict] = parts;
         const child = byView.get(childId ?? '');
         const owners = views.filter(view => (children.get(view.id) ?? []).includes(childId ?? '') && cites(parentClaim ?? '', view));
-        const hasSource = tokens(childEvidence ?? '').some(token => /^[a-z][a-z0-9-]*:.+/u.test(token) && !byView.has(token.split(':')[0]!) && !/^(generated|compiler|analysis):/u.test(token));
+        const hasSource = tokens(childEvidence ?? '').some(token => /^[a-z][a-z0-9-]*:.+/u.test(token) && !byView.has(token.split(':')[0]!) && !/^(generated|compiler|analysis|review):/u.test(token));
         if (parts.length !== 6 || parts.some(cell => !cell) || !child || owners.length !== 1 ||
             !SEMANTIC_INVARIANTS.includes(invariant ?? '') || !cites(childEvidence ?? '', child) || !hasSource || verdict !== 'supported') {
           findings.push({ level: 'error', code: 'E-518', message: `意味レビュー ${i + 1} 行目が未完了または参照不正。親・子の view:id、原資料の出典、supported 判定と action が必要` });
@@ -494,6 +591,9 @@ export function evaluateDelivery(options: DeliveryEvalOptions): DeliveryEvalResu
     }
     for (const [owner, ids] of children) for (const child of ids) {
       if (!byView.has(child)) continue;
+      if (!futureViews.has(owner) && futureViews.has(child)) findings.push({
+        level: 'error', code: 'E-520', message: `${owner} calls a To-Be detail (${child}). Confirm the intended state of both views.`,
+      });
       for (const invariant of SEMANTIC_INVARIANTS) {
         if (reviewed.get(`${owner}\u0000${child}\u0000${invariant}`) !== 1) findings.push({
           level: 'error', code: 'E-518', message: `${owner} → ${child}: ${invariant} の supported レビューが1行必要`,

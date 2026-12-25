@@ -612,6 +612,7 @@ function channelApproach({ ctx, e, u, v, gU, gV }: ForwardCase): EdgePlan {
 
 /** 試す順序。前にあるほど優先(可読性の高い形)。channelApproach は常に成立するので末尾の既定。 */
 const FORWARD_PATTERNS: readonly ForwardPattern[] = [
+  alignedHandoff,
   assocDropStraight, assocSameColumnSide, assocRiseStraight, assocIntoNonDoc, assocDropToDoc, assocRailBelow, assocRailCoWriter,
   assocRowThenColumn,
   messageIntoBoundary, messageAcrossPools, messageDownward, messageUpward, messageBottomStub, messageIntoTop,
@@ -766,5 +767,19 @@ function planRowThenColumn(
       { x: nodeCX(e.to), y: srcY },
       { x: nodeCX(e.to), y: portY(e.to, side) },
     ],
+  };
+}
+
+// A compact placement can give an isolated handoff a shared time slot.
+// In a vertical chart this logical column becomes one horizontal arrow.
+function alignedHandoff({ ctx, e, u, v, gU, gV }: ForwardCase): EdgePlan | undefined {
+  if (e.kind !== 'seq' || u.lane === v.lane || u.col !== v.col ||
+      !reserveColRun(ctx, u.col, gU, gV, e)) return undefined;
+  markExclusiveColRun(ctx, u.col);
+  const fromSide = gU < gV ? 'bottom' : 'top';
+  const toSide = gU < gV ? 'top' : 'bottom';
+  return {
+    edgeId: e.id, fromSide, toSide, pattern: gU < gV ? 'drop' : 'rise',
+    points: verticalLine(e.from, fromSide, e.to, toSide),
   };
 }

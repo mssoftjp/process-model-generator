@@ -9,12 +9,12 @@ import type { Ctx } from './context.ts';
 import { portX, portY, gutterX, nodeCX, channelY, verticalZ } from './symbols.ts';
 import { isGw, needsBottomMessagePort, bottomFree, topFree, noDownwardOut, fallbackRightY } from './predicates.ts';
 
-export function planReturn(ctx: Ctx, e: NormEdge): EdgePlan {
+export function planReturn(ctx: Ctx, e: NormEdge, preferTarget = false): EdgePlan {
   const u = cellOf(ctx, e.from);
   const v = cellOf(ctx, e.to);
   const gU = ctx.globalRow.get(rowKey(u.lane, u.row))!;
   const gV = ctx.globalRow.get(rowKey(v.lane, v.row))!;
-  if (ctx.optimizeReadability) {
+  if (ctx.optimizeReadability && !preferTarget) {
     // ループ内部の target 上チャネルではなく、source から target と反対側の外周を使う。
     // 同一行は下へ回し、前向き枝と戻り線の入れ子を構造で分離する。
     const outerRow = gV < gU ? u.row + 1 : gV > gU ? u.row : u.row + 1;

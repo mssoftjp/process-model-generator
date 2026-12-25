@@ -4,6 +4,7 @@ import type { Diagnostic, Ir, IrNode } from './types.ts';
 import { isDocLike } from './types.ts';
 import { buildPoolIndex } from './pools.ts';
 import { EVENT_SUB_START, EVENT_SUB_START_NONINT, EVENT_TRIGGER_SET, GW_XOR_SET, eventSlotOf, eventTriggerOf, isActivityKind, isEventKind, isGatewayKind } from './bpmn-kinds.ts';
+import { reviewThreshold } from './decision-review.ts';
 import { legalEvent } from './bpmn-interpret.ts';
 
 /** IR 全体の BPMN 合法性。未知・違法は警告として残し、別記号へは読み替えない。 */
@@ -133,13 +134,17 @@ export function validateIr(ir: Ir): Diagnostic[] {
   const defaultCount = new Map<string, number>();
   for (const e of ir.edges) {
     if (e.kind !== 'seq') continue;
-    if (e.isDefault && e.isConditional) {
+    if (e.isDefault && (e.isConditional || e.condition !== undefined)) {
       out.push({
         level: 'warning', code: 'W-316',
         message: `辺 ${e.from} -> ${e.to}: Default Flow に条件を付けられない`,
       });
     }
     const src = byId.get(e.from);
+    if (e.condition !== undefined && src?.kind === 'and' && !src.subtype) {
+      out.push({ level: 'warning', code: 'W-316',
+        message: `${e.from} -> ${e.to}: parallel branches cannot depend on a condition. Check which paths must run.` });
+    }
     if (e.isDefault) {
       defaultCount.set(e.from, (defaultCount.get(e.from) ?? 0) + 1);
       const legalSource = src?.kind === 'task' ||
@@ -180,7 +185,14 @@ export function validateIr(ir: Ir): Diagnostic[] {
         message: `データ関連 ${edge.from} -.-> ${edge.to} の端点にゲートウェイがある。データを読むまたは書く活動へ付け替える`,
       });
     }
-    if (!source || !target || source.kind === 'store' || target.kind === 'store') continue;
+    if (!source || !target) continue;
+    if (source.kind === 'store' || target.kind === 'store') {
+      if (poolOfNode(source.id) !== poolOfNode(target.id)) out.push({
+        level: 'warning', code: 'W-240',
+        message: `${edge.from} -> ${edge.to}: verify shared store access across participants and its owner. Use a message for an exchange.`,
+      });
+      continue;
+    }
     if (source.kind !== 'doc' && target.kind !== 'doc') continue;
     const sourcePool = poolOfNode(source.id);
     const targetPool = poolOfNode(target.id);
@@ -246,6 +258,61 @@ export function validateIr(ir: Ir): Diagnostic[] {
     incoming.push(edge.from);
     seqIn.set(edge.to, incoming);
   }
+  for (const node of ir.nodes) {
+    if (!isGatewayKind(node.kind)) continue;
+    const branches = ir.edges.filter(e => e.kind === 'seq' && e.from === node.id);
+    if (node.subtype === 'event') {
+      // BPMN 2.0.2 section 10.6.6. Each alternative must actually wait.
+      const targets = branches.map(e => byId.get(e.to));
+      const hasReceive = targets.some(n => n?.kind === 'task' && n.subtype === 'receive');
+      const invalid = targets.filter(n => {
+        if (!n || seqIn.get(n.id)?.length !== 1) return true;
+        if (n.kind === 'task' && n.subtype === 'receive') return ir.nodes.some(b => b.attachedTo === n.id);
+        return n.kind !== 'mid' || n.eventThrow || (hasReceive && n.subtype === 'message') ||
+          !['message', 'timer', 'signal', 'conditional', 'multiple'].includes(n.subtype ?? '');
+      });
+      if (branches.length < 2 || invalid.length || branches.some(e => e.condition !== undefined)) {
+        out.push({ level: 'warning', code: 'W-318',
+          message: `${node.id}: use at least two unconditional paths to dedicated catching events or receive tasks. Do not mix message catches with receive tasks. Check targets [${invalid.map(n => n?.id).join(', ')}].` });
+      }
+      continue;
+    }
+    if (node.subtype) continue;
+    if (node.kind === 'xor') {
+      const captions = branches.filter(e => !e.isDefault || e.label).map(e => e.label?.trim());
+      const tests = branches.flatMap(e => e.condition === undefined ? [] : [e.condition.trim()]);
+      out.push(...reviewThreshold(node, branches));
+      const missingExit = branches.length < 2 && (seqIn.get(node.id)?.length ?? 0) <= 1;
+      if (missingExit || (branches.length > 1 && (captions.some(c => !c) ||
+          new Set(captions).size < captions.length || new Set(tests).size < tests.length))) {
+        out.push({ level: 'warning', code: 'W-238', subject: node.id,
+          message: `${node.id}: check for a missing outcome or indistinguishable branches. Verify each condition and destination, including equality at a threshold.` });
+      }
+    }
+    if (branches.length < 2) continue;
+    // Follow only unambiguous straight branches to their first convergence.
+    // Nested choices, loops and unstructured joins need a business review.
+    const joins: string[] = [];
+    for (const branch of branches) {
+      let id = branch.to;
+      const seen = new Set([node.id]);
+      while (!seen.has(id) && seqIn.get(id)?.length === 1 && seqOut.get(id)?.length === 1) {
+        seen.add(id);
+        id = seqOut.get(id)![0]!;
+      }
+      if (!seen.has(id) && (seqIn.get(id)?.length ?? 0) > 1) joins.push(id);
+    }
+    if (joins.length !== branches.length || new Set(joins).size !== 1) continue;
+    const join = byId.get(joins[0]!)!;
+    if (join.subtype && join.kind !== 'task') continue;
+    if (node.kind === 'and' && join.kind !== 'and' && join.kind !== 'end' ||
+        node.kind === 'xor' && join.kind === 'and') {
+      out.push({ level: 'warning', code: 'W-239',
+        message: `${node.id} -> ${join.id}: ${node.kind === 'and'
+          ? 'parallel paths can trigger the next step more than once. Must all finish first?'
+          : 'the join waits for mutually exclusive paths. Check whether one result is sufficient.'}` });
+    }
+  }
   const hasReplyCredit = (sourceId: string, sourcePool: string | undefined, targetPool: string): boolean => {
     if (sourcePool === undefined) return false;
     const poolNodes = ir.nodes.filter((node) => poolOfNode(node.id) === sourcePool);
@@ -310,7 +377,7 @@ export function validateIr(ir: Ir): Diagnostic[] {
     if (hasReply || isReply) continue;
     warnedMessages.add(key);
     out.push({
-      level: 'warning', code: 'W-236',
+      level: 'warning', code: 'W-236', subject: `${edge.from}->${edge.to}`,
       message: `${edge.from} からプール ${targetPool} へのメッセージに、送信活動または後続へ戻る Message Flow がない。一方向通知か、回答待ちの欠落かを確認する`,
     });
   }
@@ -322,7 +389,7 @@ export function validateIr(ir: Ir): Diagnostic[] {
       .filter((n): n is IrNode => n !== undefined && !isDocLike(n.kind));
     if (related.some((n) => n.lane === artifact.lane)) continue;
     out.push({
-      level: 'warning', code: 'W-105',
+      level: 'warning', code: 'W-105', subject: artifact.id,
       message: `${artifact.id} の宣言レーンに関連する活動がない。作成・維持・統制の責任レーンを確認する`,
     });
   }
@@ -330,9 +397,10 @@ export function validateIr(ir: Ir): Diagnostic[] {
 }
 
 const STRICT_CODES = new Set([
+  'W-001', 'W-004', 'W-007', 'W-013', 'W-014', 'W-102', 'W-103', 'W-104', 'W-106',
   'W-207',
   'W-225',
-  'W-310', 'W-311', 'W-312', 'W-313', 'W-314', 'W-315', 'W-316',
+  'W-310', 'W-311', 'W-312', 'W-313', 'W-314', 'W-315', 'W-316', 'W-317', 'W-318',
 ]);
 
 /** strict では BPMN 合法性の警告を error に昇格する */

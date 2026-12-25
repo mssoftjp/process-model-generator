@@ -29,10 +29,15 @@ function consultingReport(dir: string, base: string[]): string {
   const rows = base.filter(Boolean);
   const semantics = ['| child | invariant | parent claim | child evidence | verdict | action |', '|---|---|---|---|---|---|'];
   for (const file of readdirSync(dir).filter(name => name.endsWith('.flow'))) {
-    const ir = parse(readFileSync(join(dir, file), 'utf8')).ir;
+    const source = readFileSync(join(dir, file), 'utf8');
+    const ir = parse(source).ir;
+    const flowHash = createHash('sha256').update(source).digest('hex');
     const hash = createHash('sha256').update(readFileSync(join(dir, file.replace(/\.flow$/, '.svg')))).digest('hex');
     rows.push(`| Synthetic process | fact | test:fixture | ${ir.id}:* | modeled | Fixture defines this process |`);
-    rows.push(`| delivery-review | view | test:fixture | ${ir.id}:* | modeled | semantic=pass; visual=pass; svg-sha256=${hash} |`);
+    for (const end of ir.nodes.filter(n => n.kind === 'end')) {
+      rows.push(`| Outcome | fact | test:fixture | ${ir.id}:${end.id} | modeled | Fixture defines this outcome |`);
+    }
+    rows.push(`| delivery-review | view | test:fixture | ${ir.id}:* | modeled | semantic=pass; visual=pass; flow-sha256=${flowHash}; svg-sha256=${hash} |`);
     for (const child of ir.nodes.filter(n => n.kind === 'task' && n.subtype === 'sub')) {
       for (const invariant of ['scope/trigger', 'participant/lane', 'entry/precondition', 'exit/continuation', 'exception/return/time', 'artifact/system/control']) {
         semantics.push(`| ${child.id} | ${invariant} | ${ir.id}:${child.id} | ${child.id}:* test:fixture | supported | none |`);
@@ -43,6 +48,172 @@ function consultingReport(dir: string, base: string[]): string {
 }
 
 describe('delivery evaluation gate', () => {
+  it('invalidates prior reviews when a guard changes under an identical SVG', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'process-revision-'));
+    try {
+      const source = `flow cost[Expense]
+lane desk
+start s
+xor check[Needs approval?]
+end review[With manager]
+end register[Registered]
+s -> check
+check -> review: [if total >= 100000] Yes
+check -> register: [if total < 100000] No`;
+      writeView(dir, 'cost', source);
+      const reportPath = join(dir, 'review.md');
+      const check = (text: string) => {
+        writeFileSync(reportPath, text);
+        return evaluateDelivery({ directory: dir, reportPath, version: VERSION, consulting: true }).findings.map(f => f.code);
+      };
+      const header = ['| claim | kind | source | view:id | status | reason |', '|---|---|---|---|---|---|'];
+      const index = '| view-index | view | generated:flow | cost:* | modeled | entry=s; exits=register,review |';
+      const valid = consultingReport(dir, [
+        ...header, index,
+        '| High | fact | manual:1 | cost:check->review | modeled | Approval |',
+        '| Low | fact | manual:2 | cost:check->register | modeled | Register |',
+      ]);
+      const stamp = (text: string) => 'flow-sha256=' + createHash('sha256').update(text).digest('hex');
+      const legacy = valid.replace(stamp(source) + '; ', '');
+      expect(check(legacy)).toEqual(['E-521']);
+      expect(check(valid)).toEqual([]);
+      expect(check(valid.replace('visual=pass', 'visual=pass; visual=fail'))).toContain('E-519');
+      expect(check(valid.replace(stamp(source), stamp(source) + '; flow-sha256=stale'))).toContain('E-521');
+      const append = (...rows: string[]) => [valid, ...header, ...rows].join('\n');
+      const proposal = '| Future limit | proposal | note:1 | cost:check | modeled | Planned |';
+      const plan = '| view-plan | view | analysis:scope | cost:* | modeled | state=tobe |';
+      expect(check(append('| Removed | fact | note:1 | cost:check | excluded | Retired |'))).toContain('E-520');
+      expect(check(append('| Old | fact | note:1 | cost:review | ? | Provisional |'))).toContain('E-514');
+      expect(check(append(index))).toContain('E-512');
+      expect(check(append(proposal))).toContain('E-520');
+      expect(check(append(plan, proposal))).toEqual([]);
+      expect(check(append(plan, plan.replace('tobe', 'asis'), proposal))).toContain('E-520');
+      expect(check(append('| Change | conflict | note:1; manual:1 | cost:check | unresolved | Check cutoff |'))).toContain('E-520');
+      expect(check(valid + report(['Change | fact | cost:check | unresolved | Check cutoff']))).toContain('E-510');
+      const revised = source.replace('>= 100000', '> 100000').replace('< 100000', '<= 100000');
+      const svg = readFileSync(join(dir, 'cost.svg'), 'utf8');
+      writeView(dir, 'cost', revised);
+      expect(readFileSync(join(dir, 'cost.svg'), 'utf8')).toBe(svg);
+      expect(check(valid)).toEqual(['E-521']);
+      expect(check(valid.replace(stamp(source), stamp(revised)))).toEqual([]);
+      writeView(dir, 'cost', source.replace(/\[if [^\]]+\] /g, ''));
+      expect(check(valid)).toContain('E-521');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('tracks repeated one-way notices separately after a revision', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'process-notices-'));
+    try {
+      writeView(dir, 'out', `flow out[Notifications]
+pool co[Company]
+lane desk
+start s
+notify[Notify customer]
+ask[Ask supplier]
+end e
+s -> notify
+notify -> ask
+ask -> e
+pool cust[Customer]
+pool sup[Supplier]
+notify ~> cust: Notice
+ask ~> sup: Inquiry`);
+      const reportPath = join(dir, 'review.md');
+      const report = consultingReport(dir, [
+        '| claim | kind | source | view:id | status | reason |', '|---|---|---|---|---|---|',
+        '| view-index | view | generated:flow | out:* | modeled | entry=s; exits=e |',
+        '| Notice | fact | manual:1 | out:notify->cust | modeled | First message |',
+        '| Inquiry | fact | manual:2 | out:ask->sup | modeled | Second message |',
+        '| W-236 | diagnostic | compiler:W-236 | out:W-236 | modeled | No reply required |',
+      ]);
+      const check = (text: string) => {
+        writeFileSync(reportPath, text);
+        return evaluateDelivery({ directory: dir, reportPath, version: VERSION, consulting: true }).findings.map(f => f.code);
+      };
+      expect(check(report)).toContain('E-513');
+      expect(check(report.replace('No reply', 'targets=notify->cust; No reply'))).toContain('E-513');
+      expect(check(report.replace('No reply', 'targets=notify->cust,ask->sup; No reply'))).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires a new source review for visually identical JIS activity changes', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'process-jis-revision-'));
+    try {
+      const source = 'flow work[Work]\nlane desk\nstart s\ntask(user) t[Check]\nend e\ns -> t\nt -> e';
+      const revised = source.replace('task(user)', 'task(service)');
+      const render = (text: string) => compile(text, { style: 'jis', strict: true, version: VERSION }).svg;
+      expect(render(revised)).toBe(render(source));
+      writeFileSync(join(dir, 'work.flow'), source);
+      writeFileSync(join(dir, 'work.svg'), render(source));
+      const reportPath = join(dir, 'review.md');
+      const report = consultingReport(dir, [
+        '| claim | kind | source | view:id | status | reason |', '|---|---|---|---|---|---|',
+        '| view-index | view | generated:flow | work:* | modeled | entry=s; exits=e |',
+      ]);
+      writeFileSync(reportPath, report);
+      const check = () => evaluateDelivery({ directory: dir, reportPath, style: 'jis', version: VERSION, consulting: true }).findings.map(f => f.code);
+      expect(check()).toEqual([]);
+      writeFileSync(join(dir, 'work.flow'), revised);
+      expect(check()).toEqual(['E-521']);
+      writeFileSync(reportPath, report.replace(/flow-sha256=\w+; /, ''));
+      expect(check()).toEqual(['E-521']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('requires business evidence for completion, synchronization and communication', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'process-evidence-'));
+    try {
+      writeView(dir, 'case', `flow case[Payment registration]
+pool client
+pool office
+lane desk
+start(message) s[Request]
+and fork[]
+a[Check order]
+b[Check receipt]
+and join[]
+register[Register payment]
+end done[Registered]
+client ~> s: Order
+s -> fork
+fork -> a
+fork -> b
+a -> join
+b -> join
+join -> register
+register -> done`);
+      const reportPath = join(dir, 'review.md');
+      const options = { directory: dir, reportPath, version: VERSION, consulting: true };
+      const rows = [
+        '| claim | kind | source | view:id | status | reason |', '|---|---|---|---|---|---|',
+        '| view-index | view | generated:flow | case:* | modeled | entry=s; exits=done |',
+        ...['fork->a', 'fork->b', 'client->s', 'join'].map(id =>
+          `| Required | fact | manual:section1 | case:${id} | modeled | Documented prerequisite |`),
+      ];
+      const valid = consultingReport(dir, rows);
+      const check = (text: string) => {
+        writeFileSync(reportPath, text);
+        return evaluateDelivery(options).findings.map(f => f.code);
+      };
+      expect(check(valid)).toEqual([]);
+      for (const target of ['done', 'client->s', 'join']) {
+        expect(check(valid.split('\n').filter(s => !s.includes('case:' + target + ' |')).join('\n'))).toContain('E-518');
+      }
+      expect(check(valid.replace('manual:section1', 'generated:flow'))).toContain('E-515');
+      expect(check(valid.replace('fact | manual:section1', 'conflict | manual:a; manual:a'))).toContain('E-515');
+      expect(check(valid.replace('fact | manual:section1', 'assume | manual:section1'))).toContain('E-514');
+      expect(check(valid.replace('fact | manual:section1 | case:fork->a | modeled',
+        'conflict | manual:a; interview:b | case:fork->a | unresolved'))).toContain('E-520');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
   it('後段のオラクルエラーも strict と納品評価の両方で拒否する', () => {
     const dir = mkdtempSync(join(tmpdir(), 'process-model-generator-eval-oracle-'));
     const source = `flow boundary[Boundary]
@@ -338,7 +509,12 @@ as -> ae`;
       const valid = consultingReport(dir, base);
       writeFileSync(reportPath, valid);
       expect(evaluateDelivery(options).findings).toEqual([]);
+      writeFileSync(reportPath, valid.replace('state=asis', 'state=tobe'));
+      expect(evaluateDelivery(options).findings.some(f => f.code === 'E-520')).toBe(true);
       for (const invalid of [
+        valid.replace('detail:* test:fixture', 'detail:* detail:removed test:fixture'),
+        valid.replace('overview:detail |', 'overview:detail overview:removed |'),
+        valid.replace('detail:* test:fixture', 'detail:* review:old'),
         valid.replace('| supported |', '| mismatch |'),
         valid.replace('| supported |', '| unresolved |'),
         valid.replace('overview:detail | detail:*', 'overview:missing | detail:*'),

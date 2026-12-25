@@ -50,6 +50,10 @@ After each answer, choose the smallest useful action:
 
 Separate narrative order from necessary dependency. Ask whether the next action must wait, whether a reply is required, and what happens when it does not arrive where relevant. A read receipt is not proof of acceptance, work starting, or completion. Preserve differences between policy, observed practice, past practice, and intended future work.
 
+When revising an existing account, read the earlier brief and its sources first. Distinguish a correction of a misunderstanding from a policy change or a future suggestion. If the distinction affects routing, check the effective date, cases already in progress and which version applies on resubmission. Read back one affected example and one that stays the same. State what the old account left unspecified.
+
+For a rule that changes who acts, ask about the smallest real case that would distinguish the accounts. For a spending threshold, try the exact amount and a case between the disputed limits. Check what amount counts, whether approvals accumulate or replace one another, who handles a rejection or mismatch, and where a corrected case resumes. Ask only what the notes leave material. For a wait, distinguish the effect of silence from a negative reply. Never supply a deadline from convention.
+
 ## Request evidence without blocking the interview
 
 When a document would resolve an important uncertainty, state why, the smallest useful part, and an alternative: a blank form, redacted example, field names, relevant timestamps, or a verbal walkthrough. Materials can arrive later. Do not demand entire mailboxes, customer lists, or credentials. Record what remains unverified if a request is declined or a source is unavailable.
@@ -79,4 +83,4 @@ At a checkpoint or when time runs out, return a concise, reusable brief:
 
 Read back the important account for correction when there is an opportunity. If there is not, say that respondent validation remains pending. Stop probing when the purpose is supported at the agreed depth, the source has no further knowledge, the user stops, or time expires. State whether this session is complete, only a supported fragment is available, or specific missing evidence prevents the intended decision. Never equate a filled checklist with completeness.
 
-Keep this brief usable without a diagram. If the user asks for a model and `process-model-generator` is available, pass the brief and unresolved evidence to it; it owns topology validation and rendering. Do not invent nodes, edges, or diagram IDs in this interview skill, and do not require the generator for standalone use.
+Keep this brief usable without a diagram. If a model is requested, pass it to `process-model-generator` when available. For material choices include the actual wording, decision maker, outcome, next responsible person, prerequisites and last proven result, with source and confidence. Mark superseded answers and what must be revisited. State what can be drawn now, which question changes the next step, and which gaps can wait. Do not invent diagram IDs or require the generator for standalone use.

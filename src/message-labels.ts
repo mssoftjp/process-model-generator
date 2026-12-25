@@ -15,6 +15,14 @@ export function crossMinusLabelEvents(g: NormGraph): Set<string> {
   const poolIdx = (id: string | undefined) => pools.indexOf(id);
   const nodePoolIdx = (id: string) => pools.indexOfNode(id);
   for (const e of g.edges) {
+    // A local document directly under a start event needs the same free
+    // port as an outgoing message. Keep external message routing dominant.
+    if (e.kind === 'assoc') {
+      const source = nodeById.get(e.from), target = nodeById.get(e.to);
+      if (source?.kind === 'start' && source.label && target?.kind === 'doc' &&
+          source.lane === target.lane && !g.edges.some(peer => peer.to === source.id ||
+            (peer.from === source.id && peer !== e && peer.kind !== 'seq'))) out.add(source.id);
+    }
     if (e.kind !== 'msg') continue;
     if (e.fromPool) {
       const fi = poolIdx(e.fromPool);

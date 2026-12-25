@@ -104,6 +104,7 @@ export interface Ir {
 export type DiagLevel = 'error' | 'warning' | 'info';
 
 export interface Diagnostic {
+  subject?: string; // Source node or edge for warning review.
   level: DiagLevel;
   code: string; // E-xxx / W-xxx / N-xxx（N = 正規化レポート）
   message: string;
@@ -155,7 +156,7 @@ export interface NodeCell {
   labelH: number;
   // イベント外置きラベルの実配置面。テキストは回転しないので向きごとに空き面が違う:
   // 横図はポートが左右 → ラベルは下(既定)/上、縦図はポートが上下 → ラベルは右(既定)/左
-  labelSide?: 'top' | 'bottom' | 'left' | 'right';
+  labelSide?: 'top' | 'bottom' | 'left' | 'right' | 'inside';
   labelShift?: number; // 横ラベルなら y、上下ラベルなら x の平行移動(境界イベント: 出る線を避ける)
 }
 
@@ -251,7 +252,7 @@ export interface NodeGeom {
   onSpine: boolean;
   provisional: boolean;
   synthetic: boolean;
-  labelSide?: 'top' | 'bottom' | 'left' | 'right';
+  labelSide?: 'top' | 'bottom' | 'left' | 'right' | 'inside';
   labelShift?: number; // 横ラベルなら y、上下ラベルなら x の平行移動(境界イベント: 出る線を避ける)
   eventThrow?: boolean;
   interrupting?: boolean;
@@ -325,7 +326,10 @@ export interface Geometry {
 
 // ---- 公開 API ----
 
+export type DiagramStyle = 'bpmn' | 'jis';
+
 export interface CompileOptions {
+  style?: DiagramStyle;
   strict?: boolean; // true: 警告水準の補完を許さない（C-15 の strict）
   // 未宣言ファイル向けの向きの既定値。DSL の orientation 宣言を正式な情報源として優先する。
   // 未指定は horizontal。

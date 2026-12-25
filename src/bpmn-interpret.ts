@@ -52,14 +52,7 @@ export function interpretNode(kindRaw: string, params: string | undefined): Inte
     }
   }
 
-  if (kindRaw === 'or') {
-    kind = 'xor';
-    return { kind, subtype: 'or', unknown, notes };
-  }
-  if (kindRaw === 'complex') {
-    kind = 'xor';
-    return { kind, subtype: 'complex', unknown, notes };
-  }
+  if (kindRaw === 'or' || kindRaw === 'complex') return finishGw('xor', kindRaw, tokens, unknown, notes);
   if (kindRaw === 'catch') {
     kind = 'mid';
     eventThrow = false;
@@ -77,14 +70,18 @@ export function interpretNode(kindRaw: string, params: string | undefined): Inte
   };
 
   if (isEventKind(kind) || kindRaw === 'catch' || kindRaw === 'throw') {
-    if (take('throw')) eventThrow = true;
-    if (take('catch')) eventThrow = false;
-    if (take('nonint') || take('noninterrupting')) interrupting = false;
-    if (take('int') || take('interrupting')) interrupting = true;
+    if (kind === 'mid' && eventThrow === undefined) {
+      if (take('throw')) eventThrow = true;
+      else if (take('catch')) eventThrow = false;
+    }
+    if (kind === 'boundary' || kind === 'start') {
+      if (take('nonint') || take('noninterrupting')) interrupting = false;
+      else if (take('int') || take('interrupting')) interrupting = true;
+    }
     let trigger: EventTrigger | undefined;
     if (take('parallelmultiple') || take('parallel')) trigger = 'parallelMultiple';
     for (const tr of EVENT_TRIGGERS) {
-      if (tr === 'none' || tr === 'parallelMultiple') continue;
+      if (tr === 'parallelMultiple') continue;
       if (take(tr)) {
         if (trigger && trigger !== tr) unknown.push(tr);
         else trigger = tr;
@@ -103,8 +100,6 @@ export function interpretNode(kindRaw: string, params: string | undefined): Inte
   }
 
   if (kind === 'task') {
-    if (take('global')) callProcess = false;
-    if (take('process')) callProcess = true;
     const hasLoop = take('loop');
     const hasSequential = take('sequential') || take('seqmi');
     const hasParallel = take('parallel') || take('parmi');
@@ -121,7 +116,7 @@ export function interpretNode(kindRaw: string, params: string | undefined): Inte
       take('sub');
       subtype = 'eventSub';
       if (take('nonint') || take('noninterrupting')) eventSubInterrupting = false;
-      if (take('int') || take('interrupting')) eventSubInterrupting = true;
+      else if (take('int') || take('interrupting')) eventSubInterrupting = true;
       if (take('parallelmultiple')) eventSubTrigger = 'parallelMultiple';
       for (const tr of EVENT_TRIGGERS) {
         if (tr === 'none' || tr === 'parallelMultiple') continue;
@@ -132,8 +127,9 @@ export function interpretNode(kindRaw: string, params: string | undefined): Inte
       }
       if (eventSubInterrupting === undefined) eventSubInterrupting = true;
     }
-    const wantsCall = take('call');
-    if (!wantsEventSub && wantsCall) {
+    if (!wantsEventSub && take('call')) {
+      if (take('global')) callProcess = false;
+      else if (take('process')) callProcess = true;
       subtype = 'call';
       for (const t of ['user', 'manual', 'script', 'rule'] as const) {
         if (take(t)) {
@@ -187,7 +183,7 @@ export function interpretNode(kindRaw: string, params: string | undefined): Inte
     if (take('collection')) collection = true;
     let subtype: string | undefined;
     for (const d of DOC_SUBTYPES) {
-      if (take(d)) subtype = d;
+      if (take(d)) { subtype = d; break; }
     }
     unknown.push(...tokens);
     if (!subtype && unknown[0]) subtype = unknown[0];

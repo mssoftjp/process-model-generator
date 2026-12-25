@@ -49,7 +49,7 @@ export function route(
   for (const e of g.edges.slice().sort((a, b) => a.declIndex - b.declIndex)) {
     const plan = e.fromPool || e.toPool
       ? planPoolMsg(ctx, e)
-      : e.isReturn ? planReturn(ctx, e) : planForward(ctx, e);
+      : e.isReturn ? planReturn(ctx, e, options?.targetReturn === e.id) : planForward(ctx, e);
     plans.push(plan);
     ctx.planned.set(e.id, plan);
   }

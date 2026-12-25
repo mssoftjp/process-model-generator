@@ -1,6 +1,6 @@
 # Process Model Generator
 
-A ChatGPT / Codex plugin with two skills: guide business interviews, then generate semantically grounded, BPMN-styled swimlane diagrams (SVG) from supported descriptions, notes, or BPMN XML. Each skill is also available separately.
+A ChatGPT / Codex plugin with two skills. Guide business interviews, then generate BPMN or JIS-style swimlane diagrams as SVG or editable Excel workbooks from descriptions, notes, or BPMN XML. Each skill is also available separately.
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js >= 18](https://img.shields.io/badge/node-%3E%3D18-brightgreen.svg)](package.json)
@@ -52,13 +52,41 @@ Workflow:
 
 The AI extracts the logical structure, converts it to the internal intermediate representation (`.flow`), and generates an SVG with compiler diagnostics.
 
+### Choose a diagram style
+
+Use the same skill with a style flag, followed by your business description:
+
+```text
+$process-model-generator -bpmn Show how a rejected invoice returns for review.
+$process-model-generator -jis Show the same process with vertical role columns.
+```
+
+BPMN is the default. JIS style uses a practical subset of flowchart symbols inspired by JIS X 0121, with roles across the top and work progressing downward. An explicit `orientation` in the input takes precedence. JIS style is a presentation choice, with no claim of full standards conformance. Use BPMN for complete XML and for unsupported constructs such as inclusive joins, timers and boundary events.
+
 ### Using the CLI
 
 Render a `.flow` file with the compiler bundled in the repository:
 
 ```bash
-node skills/process-model-generator/scripts/process-model-generator.mjs inputs/flow/process.flow -o outputs/preview/process.svg --strict
+node skills/process-model-generator/scripts/process-model-generator.mjs inputs/flow/process.flow -bpmn -o outputs/preview/process.svg --strict
+node skills/process-model-generator/scripts/process-model-generator.mjs -jis inputs/flow/process.flow -o outputs/preview/process-jis.svg --strict
 ```
+
+### Editing a diagram in Excel
+
+Ask the skill for an editable Excel diagram or give the CLI an `.xlsx` output filename. For example, run this from the repository root.
+
+```bash
+node skills/process-model-generator/scripts/process-model-generator.mjs -bpmn skills/process-model-generator/examples/dispatch-of-goods.flow -o outputs/dispatch.xlsx --strict
+```
+
+Open the **Process** sheet. Select a task to move it or edit its text. The Selection Pane shows the object role, source ID and a short caption from the original diagram. Task text wraps inside the box. Resize the box if a longer replacement no longer fits. Arrows are DrawingML connectors with references to the endpoint shapes. Branch captions (`label-edge-…`) and external names (`label-node-…`) are separate text objects. Select them together with the shape when moving them as a unit. After moving a shape, check the routing, especially on return paths, and reposition the captions if needed.
+
+If moving a task also moves arrows belonging to a neighboring decision in an older export, regenerate from the source with the updated compiler under a new filename. Reopening the old file does not repair its connections. Where several arrows enter one side, the exporter adds individual connection sites to supported shapes. Excel can still change line angles and bend positions. U-turns and routes that exceed the native elbow limits use linked connectors. Their small, transparent `joint-…` shapes keep intermediate bends in place. Leave the joints in place when moving an endpoint.
+
+The print area includes the entire diagram. The exporter switches from A4 to A3 below an estimated 70% scale. If even A3 would shrink the diagram below 60%, it uses 75% across multiple pages and looks for page breaks between shapes. Check for split labels and arrows at page boundaries. Check Print Preview before sharing, especially for wide diagrams or A4-only printers. If labels look small, try vertical lanes or adjust the paper size and scaling in Excel. Extend the print area if you move objects beyond the original diagram.
+
+The same output extension works with `-jis` for `.flow` files and with `-bpmn` for BPMN XML. The compiler creates a new workbook each time and replaces the destination if it already exists. Save manual edits under a different name. Excel edits do not update the source. For exact BPMN symbols, crossing bridges or delivery review, also generate the SVG. The workbook simplifies specialized markers and preview apps may omit connectors.
 
 ### Preparing or following up on an interview
 
@@ -117,22 +145,26 @@ For individual use on ChatGPT Web:
 The tool uses a lightweight textual DSL (`.flow`) as an intermediate representation between LLM understanding and the deterministic rendering engine. It can also be inspected and edited directly.
 
 ```flow
-flow approval-request
+flow approval_request[Approval request]
 
 pool internal[Company]
 lane Applicant
   start s[Request started]
   task draft[Draft request]
-  task revise[Revise request]
+  task submit[Submit request]
+  task revise[Correct request]
 lane Manager
-  xor review[Approval decision]
+  task check[Review request]
+  xor review[Approve request?]
   end done[Approved]
 
 s -> draft
-draft -> review
-review => done: Approved
+draft -> submit
+submit -> check
+check -> review
+review -> done: Approved
 review -> revise: Revision required
-revise -> draft
+revise ->> submit
 ```
 
 ### Core Syntax
@@ -160,13 +192,12 @@ lane Intake
   task(user,loop) review[Review request]
   boundary(timer) timeout[Deadline reached] @review
   mid(message,throw) ping[Send notice]
-  xor g[Decision]
-  end(terminate) e[Terminated]
+  end e[Notice sent]
+  end expired[Review expired]
 s -> review
-review ->/ g
-g -> ping: Condition met
+review -> ping
 ping -> e
-timeout -> e
+timeout -> expired
 ```
 
 Orientation (`orientation vertical`) is rhetorical, similar to `=>`, and does not alter underlying semantics (topology, main path, or return edges). Both horizontal and vertical layouts share the same normalization, tabular placement, and routing planning algorithms, tested against identical fuzz-oracles (`O-*`). Vertical orientation suits long timelines targeted for vertical media (e.g., reports, mobile screens).
@@ -181,8 +212,12 @@ The compiler reports DSL errors, selected structural and semantic risks, and vis
 
 | Code | Example check |
 |---|---|
+| `E-004` / `E-007` | Unsupported self-loop or unreadable statement. Write one edge per line. |
+| `E-102` / `E-103` / `E-104` / `E-106` | Missing declaration or conflicting labels for the same ID |
 | `W-207` | Invalid Message Flow endpoint |
 | `W-235` / `W-236` | Missing incoming reply or unresolved one-way message |
+| `W-238` / `W-239` | Check indistinguishable outcomes and synchronization after a choice or parallel split |
+| `E-317` / `E-318` | Malformed guard or invalid event alternatives |
 | `W-440` | Fit-to-screen text is too small; use the complete SVG at native size |
 | `W-441` | Fit-to-screen lane axis is unreadable; scrolling and zoom remain available in strict mode |
 | `N-440` | Scaled text, lane, time-axis, and crossing-hop summary |

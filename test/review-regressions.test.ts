@@ -55,9 +55,14 @@ describe('external expense review regressions', () => {
       const r = delivered;
       writeFileSync(join(dir, 'expense.flow'), source);
       writeFileSync(join(dir, 'expense.svg'), r.svg);
-      let report = ledger.replace(/svg-sha256=[a-f0-9]+/u, `svg-sha256=${createHash('sha256').update(r.svg).digest('hex')}`);
-      if (mode === 'confirmed') report = report.replace('| unknown-topology |', '| fact |').replace('| unresolved |', '| modeled |');
-      if (mode === 'outside') report = report.replace(/^.*入金確認と原本保管の双方で完了とする.*$/mu, '| 翌年度の税務申告手順 | unknown-topology | test:outside-scope | expense_settlement:* | unresolved | asked=no-channel; scope=outside; 税務申告はこの精算手続の開始終了条件に含まない |');
+      let report = ledger.replace(/svg-sha256=[a-f0-9]+/u, `flow-sha256=${createHash('sha256').update(source).digest('hex')}; svg-sha256=${createHash('sha256').update(r.svg).digest('hex')}`);
+      // Simulate a follow-up that confirms each assumption, including the completion rule.
+      if (mode !== 'unresolved') report = report.replace(/^\| ([^|]+) \| assume \| [^|]+ \| ([^|]+) \|.*$/gmu,
+        '| $1 | fact | test:confirmation | $2 | modeled | Confirmed in follow-up |').replace(/^.*入金確認と原本保管の双方で完了とする.*$/mu, [
+        '| Wait for both | fact | test:confirmation | expense_settlement:completion_join | modeled | Both results required |',
+        '| Settlement complete | fact | test:confirmation | expense_settlement:settlement_complete | modeled | Both confirmed |',
+        ...(mode === 'outside' ? ['| Tax filing | unknown-topology | test:outside-scope | expense_settlement:* | unresolved | asked=no-channel; scope=outside; Tax filing follows this process |'] : []),
+      ].join('\n'));
       writeFileSync(join(dir, 'review.md'), report);
       const result = evaluateDelivery({ directory: dir, reportPath: join(dir, 'review.md'), consulting: true, parentId: 'expense_settlement', version: 'test' });
       if (mode === 'unresolved') expect(result.findings.some(d => d.code === 'E-520')).toBe(true);

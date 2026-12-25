@@ -145,7 +145,10 @@ function keepDocsOffForeignSpine({ g, col, docIds }: PlaceCtx): void {
     if (g.edges.some((e) => e.kind === 'assoc' && e.from === n.id)) continue;
     if ([...writers].some(communicates)) continue;
     const here = col.get(n.id)!;
-    if (!foreignSpine(n.lane, here, writers)) continue;
+    // An output-only document parked on another branch can cut across
+    // both the writer's continuation and the parallel branch.
+    const crowded = g.nodes.filter(m => m.lane === n.lane && nodeCol(m.id) === here && !isDocLike(m.kind));
+    if (!foreignSpine(n.lane, here, writers) && (writers.size !== 1 || crowded.length < 2)) continue;
     const home = Math.max(...[...writers].map((id) => col.get(id) ?? 0));
     if (home !== here) col.set(n.id, home);
   }
@@ -588,6 +591,54 @@ export function* localPlacementCandidates(g: NormGraph, p: Placement, geometry: 
   const hits = rawHits(geometry.edges);
   const swappedLanes = new Set<string>();
   let count = 0;
+  // When two branches cross each other immediately after the decision,
+  // try continuing the in-lane task straight on the decision's free track.
+  for (const hit of hits) {
+    const a = edges.get(hit.a)!, b = edges.get(hit.b)!;
+    if (a.from !== b.from || [a, b].some(e => e.kind !== 'seq' || e.isReturn)) continue;
+    const gate = nodes.get(a.from)!;
+    if (gate.kind !== 'xor' || swappedLanes.has(gate.lane)) continue;
+    const targets = [nodes.get(a.to)!, nodes.get(b.to)!].filter(n => n.lane === gate.lane);
+    const task = targets[0];
+    if (targets.length !== 1 || task?.kind !== 'task' || g.nodes.some(n => n.attachedTo === task.id)) continue;
+    const dest = p.row.get(gate.id)!, col = p.col.get(task.id)!;
+    const intervals = p.reserved.get(gate.lane)!;
+    const run = intervals.find(t => t.row === p.row.get(task.id) && t.c0 === col && t.c1 === col);
+    if (!run || col !== p.col.get(gate.id)! + 1 ||
+        intervals.some(t => t.row === dest && t.c0 <= col && t.c1 >= col)) continue;
+    const row = new Map(p.row), reserved = new Map(p.reserved), laneRows = new Map(p.laneRows);
+    row.set(task.id, dest);
+    const updated = intervals.map(t => t === run ? { ...t, row: dest } : t);
+    reserved.set(gate.lane, updated);
+    laneRows.set(gate.lane, Math.max(...updated.map(t => t.row)) + 1);
+    swappedLanes.add(gate.lane);
+    yield { ...p, row, reserved, laneRows };
+    if (++count >= 2) return;
+  }
+  // In a horizontal lane a nested branch may jump over a sibling run
+  // twice. Move the entire track next to its fork, preserving the spine,
+  // column reservations and any attached nodes on the same track.
+  if (geometry.orientation === 'horizontal') {
+    for (const hit of hits) {
+      const pair = [edges.get(hit.a)!, edges.get(hit.b)!];
+      if (pair.some(e => e.kind !== 'seq' || e.isReturn)) continue;
+      const run = pair.find(e => e.points.length === 2 && e.points[0]!.y === e.points[1]!.y);
+      const branch = pair.find(e => e !== run);
+      if (!run || !branch) continue;
+      const gate = nodes.get(branch.from)!;
+      if (gate.kind !== 'xor' || swappedLanes.has(gate.lane) ||
+          [run.from, run.to, branch.to].some(id => nodes.get(id)?.lane !== gate.lane)) continue;
+      const start = p.row.get(gate.id)!, middle = p.row.get(run.from)!, end = p.row.get(branch.to)!;
+      if (!middle || !end || (middle - start) * (middle - end) >= 0 || Math.abs(middle - end) !== 1) continue;
+      const swap = (r: number) => r === middle ? end : r === end ? middle : r;
+      const row = new Map(p.row), reserved = new Map(p.reserved);
+      for (const n of g.nodes) if (n.lane === gate.lane) row.set(n.id, swap(row.get(n.id)!));
+      reserved.set(gate.lane, reserved.get(gate.lane)!.map(t => ({ ...t, row: swap(t.row) })));
+      swappedLanes.add(gate.lane);
+      yield { ...p, row, reserved };
+      if (++count >= 2) return;
+    }
+  }
   for (const hit of hits) {
     const a = edges.get(hit.a)!, b = edges.get(hit.b)!;
     const u = nodes.get(a.from), v = nodes.get(b.from);
@@ -620,4 +671,81 @@ export function* localPlacementCandidates(g: NormGraph, p: Placement, geometry: 
     yield { ...p, row };
     if (++count >= 2) return;
   }
+}
+
+// A message can cross a parallel in-lane bypass even when both wires are
+// already straight. Mirror the two tracks together, keeping the role fixed.
+export function faceMessagePartners(g: NormGraph, p: Placement, geometry: Geometry): Placement | undefined {
+  if (!g.edges.some(e => e.kind === 'msg')) return;
+  const lanes = new Set<string>();
+  const nodes = new Map(g.nodes.map(n => [n.id, n]));
+  const edges = new Map(geometry.edges.map(e => [e.id, e]));
+  for (const hit of rawHits(geometry.edges)) {
+    const pair = [edges.get(hit.a)!, edges.get(hit.b)!];
+    const seq = pair.find(e => e.kind === 'seq');
+    const msg = pair.find(e => e.kind === 'msg');
+    if (!seq || !msg || seq.isReturn || seq.points.length !== 2) continue;
+    // Only bypasses between two gateways are interchangeable with their
+    // parallel track. Keep incoming event and boundary routing anchored.
+    if (nodes.get(seq.from)?.kind !== 'xor' || nodes.get(seq.to)?.kind !== 'xor') continue;
+    const lane = nodes.get(seq.from)!.lane;
+    if (nodes.get(seq.to)!.lane !== lane || p.laneRows.get(lane) !== 2) continue;
+    if ((!msg.fromPool && nodes.get(msg.from)?.lane === lane) ||
+        (!msg.toPool && nodes.get(msg.to)?.lane === lane)) lanes.add(lane);
+  }
+  if (!lanes.size) return;
+  const row = new Map(p.row), reserved = new Map(p.reserved);
+  for (const node of g.nodes) if (lanes.has(node.lane)) row.set(node.id, 1 - row.get(node.id)!);
+  for (const lane of lanes) reserved.set(lane, reserved.get(lane)!.map(r => ({ ...r, row: 1 - r.row })));
+  return { ...p, row, reserved };
+}
+
+// For a three-way split, a shared exit stem can make independent paths
+// look like successive decisions. Move the approach run into the middle
+// of the three tracks only when the entire reserved interval fits.
+export function centerBranchRuns(g: NormGraph, p: Placement): Placement | undefined {
+  const row = new Map(p.row);
+  const reserved = new Map(p.reserved);
+  const nodes = new Map(g.nodes.map(n => [n.id, n]));
+  let changed = false;
+  for (const gate of g.nodes) {
+    if (gate.kind !== 'xor' && gate.kind !== 'and') continue;
+    const outs = g.edges.filter(e => e.kind === 'seq' && e.from === gate.id);
+    if (outs.length !== 3 || outs.some(e => e.isReturn || e.mainHint || e.label || nodes.get(e.to)?.lane !== gate.lane)) continue;
+    const tracks = outs.map(e => row.get(e.to)!).sort((a, b) => a - b);
+    if (new Set(tracks).size !== 3) continue;
+    const middle = tracks[1]!, from = row.get(gate.id)!;
+    if (middle === from) continue;
+    const intervals = reserved.get(gate.lane)!;
+    const run = intervals.find(r => r.row === from && r.c1 === p.col.get(gate.id));
+    if (!run || intervals.some(r => r.row === middle && r.c0 <= run.c1 && r.c1 >= run.c0)) continue;
+    const members = g.nodes.filter(n => n.lane === gate.lane && row.get(n.id) === from &&
+      p.col.get(n.id)! >= run.c0 && p.col.get(n.id)! <= run.c1);
+    if (members.some(n => n.attachedTo)) continue;
+    for (const n of members) row.set(n.id, middle);
+    let updated = intervals.map(r => r === run ? { ...r, row: middle } : r);
+    // A short exit before the split may occupy a fourth track. When its
+    // entire run ends before all three outcomes start, pack it above them.
+    const high = tracks[0]!;
+    const early = intervals.find(r => r.row === high - 1 && r.c1 < run.c1);
+    if (early && !updated.some(r => r.row === high && r.c0 <= early.c1)) {
+      for (const n of g.nodes) {
+        if (n.lane === gate.lane && row.get(n.id) === early.row &&
+            p.col.get(n.id)! >= early.c0 && p.col.get(n.id)! <= early.c1) row.set(n.id, high);
+      }
+      updated = updated.map(r => r === early ? { ...r, row: high } : r);
+    }
+    reserved.set(gate.lane, updated);
+    changed = true;
+  }
+  if (!changed) return;
+  const laneRows = new Map(p.laneRows);
+  for (const [lane, intervals] of reserved) {
+    if (intervals === p.reserved.get(lane)) continue;
+    const used = [...new Set(intervals.map(r => r.row))].sort((a, b) => a - b);
+    for (const n of g.nodes) if (n.lane === lane) row.set(n.id, used.indexOf(row.get(n.id)!));
+    reserved.set(lane, intervals.map(r => ({ ...r, row: used.indexOf(r.row) })));
+    laneRows.set(lane, used.length);
+  }
+  return { ...p, row, reserved, laneRows };
 }

@@ -54,6 +54,8 @@ export interface Ctx {
 }
 
 export interface RouteOptions {
+  /** Reserve the receiving row's upper channel for this return. */
+  targetReturn?: string;
   /** Cycle C: 隣接プール間メッセージの対象側溝を反対面へ。辺 ID の集合。 */
   gapDestFlip?: ReadonlySet<string>;
 }

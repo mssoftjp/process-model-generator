@@ -42,5 +42,6 @@ it('only allows a no-exit sibling loop when a parallel path can terminate its po
   expect(() => compile(source,{strict:true})).not.toThrow();
   expect(() => compile(source.replace('and fork','xor fork'),{strict:true})).toThrow('E-227');
   expect(() => compile(source.replace('end(terminate)','end'),{strict:true})).toThrow('E-227');
-  expect(() => compile(source+'\ntask island\nisland -> island',{strict:true})).toThrow('E-226');
+  expect(() => compile(source+'\ntask island\nisland -> island',{strict:true})).toThrow('E-004');
+  expect(() => compile(source+'\ntask island\ntask other\nisland -> other\nother -> island',{strict:true})).toThrow('E-226');
 });

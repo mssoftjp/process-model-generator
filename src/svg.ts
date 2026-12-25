@@ -11,7 +11,8 @@ import {
 import { hasBottomActivityMarker, hasTopTaskIcon, isGatewayKind, isThrowEvent } from './bpmn.ts';
 import { EDGE_FONT_SIZE, FONT_SIZE, LINE_H, measureText, TITLE_FONT_SIZE } from './metrics.ts';
 import { OUT_LABEL_FONT, OUT_LABEL_LINE_H } from './measure.ts';
-import type { EdgeGeom, Geometry, NodeGeom, Pt } from './types.ts';
+import { DATA_SLANT, DISK_RISE, isJisConnector, WAVE_CONTROL, WAVE_INSET } from './jis-shapes.ts';
+import type { DiagramStyle, EdgeGeom, Geometry, NodeGeom, Pt } from './types.ts';
 
 const FONT = `'Hiragino Kaku Gothic ProN','Hiragino Sans','Noto Sans JP','Yu Gothic',Meiryo,sans-serif`;
 
@@ -31,11 +32,32 @@ const C = {
   title: '#18181b',
 };
 
-export function renderSvg(geo: Geometry, version = 'dev'): string {
+// Use explicit positions so SVG importers need no vertical writing-mode
+// support. Keep mixed scripts and punctuation that require vertical forms
+// together in their original rotated run.
+function sideHeading(label: string, x: number, y: number, height: number, pool: boolean): string {
+  const weight = pool ? ' font-weight="600"' : '';
+  const font = `font-size="12"${weight}`;
+  const align = `fill="${C.subText}" text-anchor="middle" dominant-baseline="central"`;
+  const chars = Array.from(label);
+  if (/^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}々・]+$/u.test(label) &&
+      !/[\uff61-\uff9f]/u.test(label) && chars.length * 12 + 16 <= height) {
+    const step = Math.min(14, (height - 16) / chars.length);
+    const spans = chars.map((ch, i) => {
+      const cy = y + (i - (chars.length - 1) / 2) * step;
+      return `<tspan x="${x}" y="${cy.toFixed(2)}">${esc(ch)}</tspan>`;
+    });
+    return `<text ${font} ${align} aria-label="${esc(label)}">${spans.join('')}</text>`;
+  }
+  const fit = pool ? '' : ` textLength="${measureText(label, 12).toFixed(1)}" lengthAdjust="spacingAndGlyphs"`;
+  return `<text x="${x}" y="${y}" ${font}${fit} ${align} transform="rotate(-90 ${x} ${y})">${esc(label)}</text>`;
+}
+
+export function renderSvg(geo: Geometry, version = 'dev', style: DiagramStyle = 'bpmn'): string {
   const gid = idAllocator();
   const parts: string[] = [];
   parts.push(
-    `<svg xmlns="http://www.w3.org/2000/svg" data-process-model-generator="${esc(version)}" width="${geo.width}" height="${geo.height}" viewBox="0 0 ${geo.width} ${geo.height}" font-family="${esc(FONT)}">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" data-process-model-generator="${esc(version)}"${style === 'jis' ? ' data-style="jis"' : ''} width="${geo.width}" height="${geo.height}" viewBox="0 0 ${geo.width} ${geo.height}" font-family="${esc(FONT)}">`,
   );
   parts.push(`<rect width="${geo.width}" height="${geo.height}" fill="${C.bg}"/>`);
 
@@ -44,7 +66,7 @@ export function renderSvg(geo: Geometry, version = 'dev'): string {
   }
 
   // プール帯とレーン帯。見出しは読み始めの側(横図=左、縦図=上)に置き、
-  // テキストは横図では回転、縦図ではそのまま横書きにする(テキストは絵と一緒に回らない)。
+  // Vertical diagrams keep their headings horizontal.
   const vertical = geo.orientation === 'vertical';
   const poolHeaderT = geo.pools.length > 0 ? 34 : 0; // 見出し帯の厚み
   const laneHeaderT = geo.headerW - poolHeaderT;
@@ -63,7 +85,10 @@ export function renderSvg(geo: Geometry, version = 'dev'): string {
       out.push(`<rect x="${lane.x}" y="${lane.y}" width="${lane.w}" height="${lane.h}" fill="#f1f1f3" stroke="#a1a1aa" stroke-width="1.5"/>`);
       const bx = lane.x + lane.w / 2;
       const by = lane.y + lane.h / 2;
-      if (vertical) {
+      if (vertical && style === 'jis' && measureText(lane.label, 12) <= lane.w - 12) {
+        out.push(`<rect x="${lane.x}" y="${lane.y}" width="${lane.w}" height="${poolHeaderT}" fill="#e4e4e7"/>`,
+          text(lane.label, bx, lane.y + poolHeaderT / 2, 12, C.subText, 'middle', 600, true));
+      } else if (vertical) {
         out.push(
           `<text x="${bx}" y="${by}" font-size="13" font-weight="600" fill="${C.subText}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${bx} ${by})">${esc(lane.label)}</text>`,
         );
@@ -92,11 +117,7 @@ export function renderSvg(geo: Geometry, version = 'dev'): string {
         `<text x="${ix + iw / 2}" y="${iy + laneHeaderT / 2}" font-size="12" textLength="${measureText(lane.label, 12).toFixed(1)}" lengthAdjust="spacingAndGlyphs" fill="${C.subText}" text-anchor="middle" dominant-baseline="central">${esc(lane.label)}</text>`,
       );
     } else {
-      const lx = ix + laneHeaderT / 2;
-      const ly = lane.y + lane.h / 2;
-      out.push(
-        `<text x="${lx}" y="${ly}" font-size="12" textLength="${measureText(lane.label, 12).toFixed(1)}" lengthAdjust="spacingAndGlyphs" fill="${C.subText}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${lx} ${ly})">${esc(lane.label)}</text>`,
-      );
+      out.push(sideHeading(lane.label, ix + laneHeaderT / 2, lane.y + lane.h / 2, lane.h, false));
     }
     return out.join('\n');
   };
@@ -122,11 +143,7 @@ export function renderSvg(geo: Geometry, version = 'dev'): string {
           );
         } else {
           inner.push(`<rect x="${pool.x}" y="${pool.y}" width="${poolHeaderT}" height="${pool.h}" fill="#e4e4e7"/>`);
-          const px = pool.x + poolHeaderT / 2;
-          const py = pool.y + pool.h / 2;
-          inner.push(
-            `<text x="${px}" y="${py}" font-size="12" font-weight="600" fill="${C.subText}" text-anchor="middle" dominant-baseline="central" transform="rotate(-90 ${px} ${py})">${esc(pool.label)}</text>`,
-          );
+          inner.push(sideHeading(pool.label, pool.x + poolHeaderT / 2, pool.y + pool.h / 2, pool.h, true));
         }
       }
       geo.lanes.forEach((lane, i) => {
@@ -147,7 +164,14 @@ export function renderSvg(geo: Geometry, version = 'dev'): string {
 
   // 辺レイヤ(ノードより下層)とノードレイヤ
   const emphasizedNodes = new Set(geo.edges.filter(e => e.mainHint).flatMap(e => [e.from, e.to]));
-  parts.push(layer('layer-edges', geo.edges.map((e) => group(gid('edge', e.id), renderEdge(e)))));
+  // Allocate stable editing IDs in declaration order. Paint message
+  // bridges above the wires they cross, even for a message declared first.
+  const wires: string[] = [], bridges: string[] = [];
+  for (const e of geo.edges) {
+    const layer = e.kind === 'msg' && e.hops?.length ? bridges : wires;
+    layer.push(group(gid('edge', e.id), renderEdge(e)));
+  }
+  parts.push(layer('layer-edges', [...wires, ...bridges]));
   parts.push(layer('layer-nodes', geo.nodes.map((n) => group(gid('node', n.id), renderNode(n, emphasizedNodes.has(n.id))))));
 
   parts.push('</svg>');
@@ -187,9 +211,60 @@ function idAllocator(): (prefix: string, raw: string) => string {
 
 // ---- ノード ----
 
+function renderJisNode(n: NodeGeom, stroke: string, sw: number): string {
+  const { x, y, w, h, cx, cy } = n;
+  const attrs = `fill="${C.nodeFill}" stroke="${stroke}" stroke-width="${sw}"${n.provisional ? ' stroke-dasharray="5 3"' : ''}`;
+  const box = `x="${x}" y="${y}" width="${w}" height="${h}"`;
+  const path = (kind: string, d: string) => `<path data-jis="${kind}" d="${d}" ${attrs}/>`;
+  const out: string[] = [];
+  let shift = 0;
+  switch (n.kind) {
+    case 'start':
+    case 'end':
+      out.push(`<rect data-jis="terminal" ${box} rx="${h / 2}" ${attrs}/>`);
+      break;
+    case 'xor':
+      out.push(isJisConnector(n)
+        ? `<circle data-jis="connector" cx="${cx}" cy="${cy}" r="${w / 2}" ${attrs}/>`
+        : path('decision', `M ${cx} ${y} L ${x + w} ${cy} L ${cx} ${y + h} L ${x} ${cy} Z`));
+      break;
+    case 'and':
+      out.push(path('parallel', `M ${x} ${y} h ${w} M ${x} ${y + h} h ${w}`));
+      break;
+    case 'task': {
+      const predefined = n.subtype === 'call' || n.subtype === 'sub';
+      out.push(`<rect data-jis="${predefined ? 'predefined' : 'process'}" ${box} ${attrs}/>`);
+      if (predefined) out.push(path('bars', `M ${x + 8} ${y} v ${h} M ${x + w - 8} ${y} v ${h}`));
+      break;
+    }
+    case 'doc':
+      if (n.subtype === 'input' || n.subtype === 'output') {
+        out.push(path('data', `M ${x + DATA_SLANT} ${y} H ${x + w} L ${x + w - DATA_SLANT} ${y + h} H ${x} Z`));
+      } else {
+        const bottom = y + h - WAVE_INSET;
+        out.push(path('document', `M ${x} ${bottom} C ${x + w / 3} ${bottom + WAVE_CONTROL} ${x + 2 * w / 3} ${bottom - WAVE_CONTROL} ${x + w} ${bottom} V ${y} H ${x} Z`));
+        shift = -WAVE_INSET;
+      }
+      break;
+    case 'store': {
+      const r = DISK_RISE;
+      out.push(path('store', `M ${x} ${y + r} V ${y + h - r} A ${w / 2} ${r} 0 0 0 ${x + w} ${y + h - r} V ${y + r} Z`),
+        `<ellipse cx="${cx}" cy="${y + r}" rx="${w / 2}" ry="${r}" ${attrs}/>`);
+      shift = r;
+      break;
+    }
+  }
+  n.labelLines.forEach((line, i) => {
+    const baseline = cy + shift + (i - (n.labelLines.length - 1) / 2) * LINE_H;
+    out.push(text(line, cx, baseline, FONT_SIZE, C.text, 'middle', 400, true));
+  });
+  return out.join('\n');
+}
+
 function renderNode(n: NodeGeom, emphasized: boolean): string {
   const stroke = n.provisional ? C.provisional : emphasized ? C.nodeSpine : C.node;
   const sw = emphasized ? 1.6 : 1.25;
+  if (n.labelSide === 'inside') return renderJisNode(n, stroke, sw);
   const out: string[] = [];
 
   if (n.kind === 'task') {
@@ -378,7 +453,15 @@ function renderEdge(e: EdgeGeom): string {
   const condAttr = e.isConditional ? ' data-edge-conditional="true"' : '';
   const mainAttr = e.mainHint ? ' data-main-path="true"' : '';
   const returnAttr = e.returnHint ? ' data-return-hint="true"' : '';
-  out.push(`<path d="${pathWithHops(linePts, e.hops)}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}${assocAttr}${defaultAttr}${condAttr}${mainAttr}${returnAttr}/>`);
+  // Keep the small bridge legible even when a gap in the message
+  // dashes would otherwise erase the crest of the arc.
+  const bridges: string[] = [];
+  const path = pathWithHops(linePts, e.hops, isMsg ? bridges : undefined);
+  out.push(`<path d="${path}" fill="none" stroke="${stroke}" stroke-width="${sw}"${dash}${assocAttr}${defaultAttr}${condAttr}${mainAttr}${returnAttr}/>`);
+  if (bridges.length) {
+    out.push(`<path d="${bridges.join(' ')}" fill="none" stroke="${C.bg}" stroke-width="${sw + 4}"/>`);
+    out.push(`<path data-message-bridge="true" d="${bridges.join(' ')}" fill="none" stroke="${stroke}" stroke-width="${sw}"/>`);
+  }
   const bx = last.x - dx * ARROW_L;
   const by = last.y - dy * ARROW_L;
   const px = dy !== 0 ? ARROW_W / 2 : 0;
@@ -415,7 +498,7 @@ function renderEdge(e: EdgeGeom): string {
     out.push(conditionalDiamond(pts[0]!, pts[1]!, stroke));
   }
   if (e.label && e.labelPos) {
-    out.push(text(e.label, e.labelPos.x, e.labelPos.y + EDGE_FONT_SIZE / 2 + 2, EDGE_FONT_SIZE, C.subText, 'start', 400, false, true));
+    out.push(text(e.label, e.labelPos.x, e.labelPos.y + EDGE_FONT_SIZE / 2 + 2, EDGE_FONT_SIZE, C.subText, 'start', 400, true, true));
   }
   return out.join('\n');
 }
@@ -452,7 +535,7 @@ function conditionalDiamond(a: Pt, b: Pt, stroke: string): string {
  * ホップ入りのパス文字列(C-43)。水平区間は上に、垂直区間は右に半円で膨らむ。
  * 近接ホップ(間隔 < 2r+2)は一つの楕円弧にまとめる。
  */
-function pathWithHops(pts: Pt[], hops: EdgeGeom['hops']): string {
+function pathWithHops(pts: Pt[], hops: EdgeGeom['hops'], bridges?: string[]): string {
   let d = `M ${pts[0]!.x} ${pts[0]!.y}`;
   for (let k = 0; k + 1 < pts.length; k++) {
     const a = pts[k]!;
@@ -485,11 +568,11 @@ function pathWithHops(pts: Pt[], hops: EdgeGeom['hops']): string {
     for (const c of clusters) {
       const [start, end] = dir > 0 ? [c.lo - HOP_R, c.hi + HOP_R] : [c.hi + HOP_R, c.lo - HOP_R];
       const rLong = Math.abs(end - start) / 2;
-      if (horizontal) {
-        d += ` L ${start} ${a.y} A ${rLong} ${HOP_R} 0 0 ${sweep} ${end} ${a.y}`;
-      } else {
-        d += ` L ${a.x} ${start} A ${HOP_R} ${rLong} 0 0 ${sweep} ${a.x} ${end}`;
-      }
+      const arc = horizontal
+        ? `${start} ${a.y} A ${rLong} ${HOP_R} 0 0 ${sweep} ${end} ${a.y}`
+        : `${a.x} ${start} A ${HOP_R} ${rLong} 0 0 ${sweep} ${a.x} ${end}`;
+      d += ` L ${arc}`;
+      bridges?.push(`M ${arc}`);
     }
     d += ` L ${b.x} ${b.y}`;
   }
