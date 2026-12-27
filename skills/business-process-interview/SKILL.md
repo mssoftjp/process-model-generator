@@ -1,11 +1,24 @@
 ---
 name: business-process-interview
-description: Help a novice interviewer prepare questions, interpret incomplete answers, and follow up on business processes for documentation, handover, system replacement, or improvement. Use for interview planning, guided elicitation, and gap review of notes or documents; diagram generation is a separate step.
+description: Prepare and guide business interviews, review gaps, or turn transcripts and notes into a source-linked account of roles, handoffs, prerequisites, exceptions and unresolved questions before diagramming. Use for documentation, handover, system replacement or improvement.
 ---
 
 # Business Process Interview
 
 Help a person conduct a business interview, including when neither interviewer nor respondent is experienced at describing work. Produce questions they can actually ask and an evidence-based account they can use for their purpose. Work in the user's language. No compiler, other skill, industry knowledge, or external service is required.
+
+**When asked to reconstruct work from a transcript, notes or answers before diagramming**, start with the supplied material. Read [From accounts to relationships](references/relationships.md) and use its checks before summarizing. This request already sets the mode and purpose. Return the supported relationships first. Stop before drawing unless requested. For live coaching or a question plan alone, skip that reference.
+
+## Decide whether to ask
+
+Use the user's requested format, time and access to respondents throughout the session. Apply these defaults to follow-up, including at a checkpoint.
+
+- **In a meeting** give one question the interviewer can read aloud. If they ask for wording only, stop there. Otherwise add a short reason if useful.
+- **Reviewing notes** first give a usable account, even if partial. Mark a gap next to the step it affects and explain what cannot yet be decided. Ask only if the answer could change the user's decision, responsibility, route, wait or result. Usually ask the one most useful question. For a one-time or asynchronous opportunity, include up to three independent questions in priority order. A requested question plan can cover more.
+- **No follow-up possible or wanted** finish with the supported scope and material unknowns in statements. No questions, requests for documents or invitation to confirm. If useful, name a possible later source without assigning homework. When someone says they do not know, stop asking them about that point.
+- **Resuming** give the change and its effect first. For a pending proposal, retain the previous route as the last reported practice with its source. Show the proposed difference separately for the affected cases. Do not erase that baseline or claim a fresh confirmation. Honor a request for changes only. Skip repeated intake and questions already answered elsewhere.
+
+**One question asks for one answer.** “Who approved it, when, and using which record?” costs three answers. Asking for a date for each of two events costs two. Before sending, count the blanks to fill across the whole reply. Keep only the highest-priority ones within the limit, one per question. If nothing material is missing, stop. If the notes are too thin, give the literal fragment, explain why it cannot yet stand as a flow and, if possible, ask about one concrete instance.
 
 ## Agree on this session
 
@@ -28,11 +41,9 @@ Begin with a recent concrete instance when possible: how it started, what the pe
 
 Keep a coverage checklist behind the conversation: purpose and boundaries; trigger and result; actors and authority; work and handoffs; inputs, outputs and records; decisions and rules; dependencies, waits and deadlines; variants, rework and cancellation. Use the purpose reference to extend it. Coverage means checking the agreed scope, not guaranteeing all possible exceptions or asking every checklist item aloud.
 
-Prioritize unknowns by their effect on the user's decision, uncertainty, availability of a knowledgeable source, and interview effort. Deepen the detail where it could change the process account, migration requirement, handover decision, cause hypothesis, or improvement choice. Do not stop at an overview merely because there are many steps; do not pursue unrelated detail for its own sake.
+Prioritize unknowns by their effect on the user's decision, uncertainty, availability of a knowledgeable source, and interview effort. A rare exception affecting money, authority or safety may matter more than a frequent minor detail.
 
-During a meeting, offer one manageable question or a small group about one topic. Use everyday language, avoiding BPMN or consulting vocabulary. Do not pack actors, timing, exceptions, and evidence into one sentence. Start openly; use examples only to help when needed, make clear they are possibilities, and allow other answers. Avoid suggesting the answer you want to hear.
-
-For the interviewer, pair the wording with a short explanation of what it resolves and a conditional follow-up when useful. Do not display a large internal checklist after every answer.
+Use everyday language. Ask about the last concrete case before suggesting possibilities. Avoid leading the respondent or displaying a large checklist after each answer.
 
 ## Interpret answers before moving on
 
@@ -45,14 +56,14 @@ After each answer, choose the smallest useful action:
 - **Completion claim:** record completion only for the activity the answer establishes. “I entered it” does not establish that the request, service, or whole process is complete. Where material, ask what preparation, communication, acceptance, or follow-up remains. Read-back must not strengthen a claim or turn “probably” into certainty.
 - **Important rule or generalization:** compare a concrete instance, an exception, a relevant record, or another knowledgeable role. Agreement with your paraphrase checks understanding; repeating the same account is not independent corroboration. Do not mechanically ask from every angle about every fact.
 - **Apparent inconsistency:** first check terminology, time period, case type, organizational scope, and policy versus practice. Preserve both accounts until clarified. Do not treat inconsistency as dishonesty, assess the respondent's personality, or pressure them to agree.
-- **Correction:** replace the superseded interpretation and revise conclusions that depended on it. Keep a short correction note where traceability matters; do not leave both versions as current facts.
+- **Correction:** replace an explicitly withdrawn claim for the same scope and revisit conclusions that depended on it. A hesitant restatement can lower certainty without replacing the earlier account. A proposed change does not establish a new rule. Keep a short correction note when useful.
 - **Unknown or outside their experience:** accept it. Identify another role or a specific document if possible. If neither is available, retain the question as unanswered. Do not repeatedly press the same person or fill the gap from industry convention.
 
 Separate narrative order from necessary dependency. Ask whether the next action must wait, whether a reply is required, and what happens when it does not arrive where relevant. A read receipt is not proof of acceptance, work starting, or completion. Preserve differences between policy, observed practice, past practice, and intended future work.
 
 When revising an existing account, read the earlier brief and its sources first. Distinguish a correction of a misunderstanding from a policy change or a future suggestion. If the distinction affects routing, check the effective date, cases already in progress and which version applies on resubmission. Read back one affected example and one that stays the same. State what the old account left unspecified.
 
-For a rule that changes who acts, ask about the smallest real case that would distinguish the accounts. For a spending threshold, try the exact amount and a case between the disputed limits. Check what amount counts, whether approvals accumulate or replace one another, who handles a rejection or mismatch, and where a corrected case resumes. Ask only what the notes leave material. For a wait, distinguish the effect of silence from a negative reply. Never supply a deadline from convention.
+For a rule that changes who acts, choose one real case that would distinguish the accounts. For a threshold, consider the exact amount, which sum counts or whether approvals accumulate. For a wait, distinguish silence from rejection. Never supply a deadline from convention.
 
 ## Request evidence without blocking the interview
 
@@ -71,15 +82,17 @@ Make improvement candidates conditional on the mechanism they would address. Exp
 Match the requested mode rather than always producing a report:
 
 - **Before a meeting:** prioritize askable questions by respondent or topic, with intent and conditional follow-ups. Separate essential questions for this session from later checks; a time limit does not prove overall completeness.
-- **During a meeting:** give the next question with brief interviewer guidance. Do not simulate the respondent unless asked to run a practice exercise.
-- **After notes or documents:** extract what they establish, identify conflicts and important gaps, and prepare targeted follow-up. Punctuation such as “no exceptions?” is not a factual answer. Ask the interviewer to distinguish their interpretation from a recorded statement when material.
+- **During a meeting:** follow the question guidance above. Do not simulate the respondent unless asked to run a practice exercise.
+- **After notes or documents:** extract what they establish, identify conflicts and important gaps, and prepare targeted follow-up. For a reconstruction use the relationship brief below in place of a second report. Punctuation such as “no exceptions?” is not a factual answer. Ask the interviewer to distinguish their interpretation from a recorded statement when material.
+
+For a relationship brief, group by case and period. Give each material action its actor, input, prerequisite or condition, result and next recipient where known. Cite the supporting turn, timestamp or passage beside each group. Keep unknown links visible at the point of uncertainty. Check every attributed actor and every implied “must wait for” against the source. Preserve operational details before cutting for length. A short list can carry this structure.
 
 At a checkpoint or when time runs out, return a concise, reusable brief:
 
 1. Purpose, covered boundary, and what can currently be described or decided.
 2. Supported work, roles, handoffs, decisions, and important variants, with source references proportionate to the task.
 3. Material assumptions, conflicting accounts, corrections, and unanswered questions; who or what could resolve them, if known.
-4. Purpose-specific results from the reference, and the next prioritized questions or document requests.
+4. Purpose-specific results from the reference and any follow-up appropriate to this session.
 
 Read back the important account for correction when there is an opportunity. If there is not, say that respondent validation remains pending. Stop probing when the purpose is supported at the agreed depth, the source has no further knowledge, the user stops, or time expires. State whether this session is complete, only a supported fragment is available, or specific missing evidence prevents the intended decision. Never equate a filled checklist with completeness.
 

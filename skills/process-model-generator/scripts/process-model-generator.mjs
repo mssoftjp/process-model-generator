@@ -10050,7 +10050,7 @@ if (process.stderr.isTTY) {
 }
 var args = process.argv.slice(2);
 if (args.includes("--version")) {
-  print(process.stdout, "0.3.0");
+  print(process.stdout, "0.3.1");
   process.exit(0);
 }
 var jis = args.includes("-jis");
@@ -10079,7 +10079,7 @@ if (args[0] === "eval") {
     parentId,
     consulting,
     style,
-    version: "0.3.0"
+    version: "0.3.1"
   });
   for (const finding of result.findings) {
     const tag = finding.level === "error" ? "ERROR" : finding.level === "warning" ? "WARN " : "info ";
@@ -10110,7 +10110,7 @@ try {
     const directory = mkdtempSync(tmpdir() + "/bpmn-detail-");
     try {
       execFileSync("python3", [fileURLToPath(new URL("./bpmn-detail.py", import.meta.url)), input, directory, input]);
-      const result2 = detailSheet(directory, verticalDefault ? "vertical" : "horizontal", "0.3.0");
+      const result2 = detailSheet(directory, verticalDefault ? "vertical" : "horizontal", "0.3.1");
       if (output) {
         const content = excel ? renderXlsx(result2.sections, result2.width, result2.height) : result2.svg;
         mkdirSync(dirname(output), { recursive: true });
@@ -10128,7 +10128,7 @@ try {
     strict,
     style,
     orientation: verticalDefault ? "vertical" : void 0,
-    version: "0.3.0"
+    version: "0.3.1"
   });
   for (const d of result.diagnostics) {
     const tag = d.level === "error" ? "ERROR" : d.level === "warning" ? "WARN " : "info ";

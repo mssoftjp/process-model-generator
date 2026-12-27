@@ -32,7 +32,12 @@ const SKILL_FILES = [
 ];
 
 const INTERVIEW_ROOT = 'skills/business-process-interview';
-const INTERVIEW_FILES = ['SKILL.md', 'agents/openai.yaml', 'references/purpose-and-questions.md'];
+const INTERVIEW_FILES = [
+  'SKILL.md',
+  'agents/openai.yaml',
+  'references/purpose-and-questions.md',
+  'references/relationships.md',
+];
 
 function readJson(path) {
   return JSON.parse(readFileSync(path, 'utf8'));

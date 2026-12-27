@@ -1,3 +1,7 @@
+# Keep public documentation visible, subject to the exclusions below.
+!/docs/
+!/docs/**
+
 # Dependencies
 node_modules/
 .venv/
@@ -67,9 +71,14 @@ yarn-debug.log*
 yarn-error.log*
 pnpm-debug.log*
 
-# Local source corpora stay private; publish reviewed examples under test/fixtures/.
 # Add other machine-specific exclusions to .git/info/exclude.
 
-# Repository documentation is public even when /docs/ is excluded locally.
-!/docs/
-!/docs/**
+# Keep local interview material out of the public test fixtures.
+/test/fixtures/interview/
+
+# Local notes and credentials, including within documentation directories.
+[Aa][Gg][Ee][Nn][Tt][Ss].local.md
+AGENTS.override.md
+CLAUDE.local.md
+*.p8
+Config/Local.xcconfig

@@ -75,7 +75,9 @@ For `view` rows use a source such as `generated:flow`; for warning dispositions 
 
 ## Ask only topology-changing questions
 
-Ask when an in-scope unknown could change any of the following:
+If the user declines follow-up or nobody is available, skip all questions in this workflow. State each material gap and its effect beside the affected step. Draw only a supported fragment with a known start and result, or return the brief alone if none exists. Record `asked=no-channel` for an unresolved route when no question could be asked.
+
+When follow-up is welcome and possible, ask only if an in-scope unknown could change any of the following:
 
 - process boundary, start, or end;
 - participant, pool, lane, or responsibility handoff;
@@ -85,8 +87,8 @@ Ask when an in-scope unknown could change any of the following:
 
 Use a recent example to distinguish competing accounts. Ask one short round in the user's language. State the business consequence of each answer, allow other answers and leave harmless wording for later. Avoid interviewing the user again about facts already in the brief.
 
-- **Requested full reconstruction.** Ask before drawing when the missing answer changes a required path. If the answer is unavailable, narrow to a closed fragment. If none exists, return the brief and the first question that unlocks progress.
-- **Explicit meeting draft or partial result.** In the same response, give the questions and any useful, supported closed fragment. Name the last proven milestone in the title and end. Keep missing outcomes visible alongside the diagram. Do not pass the draft as reviewed delivery. A terminal called "unknown" or a speculative arrow to a real activity would still assert an outcome or dependency.
+- **Requested full reconstruction.** If follow-up is possible and wanted, ask before drawing when the missing answer changes a required path. If the answer is unavailable, narrow to a closed fragment. If none exists, return the brief and explain what prevents reconstruction.
+- **Explicit meeting draft or partial result.** Give any useful, supported closed fragment alongside the gaps and any permitted follow-up questions. Name the last proven milestone in the title and end. Keep missing outcomes visible alongside the diagram. Do not pass the draft as reviewed delivery. A terminal called "unknown" or a speculative arrow to a real activity would still assert an outcome or dependency.
 - **Explicit hypothetical design.** State adopted assumptions in the diagram and ledger. Use provisional marks for inferred elements. Keep actual practice and proposals distinct.
 
 ### Transfer the interview brief

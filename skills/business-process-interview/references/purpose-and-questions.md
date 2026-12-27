@@ -85,7 +85,7 @@ Include document requests only when they help, naming a small relevant part and 
 
 ### After notes or at a pause
 
-Use a short account plus, when helpful, a table:
+Use a short account plus, when helpful, a table. Omit the last column if no follow-up is possible. Keep questions within the session's limits across the whole answer, including tables and conditional prompts.
 
 | Statement or gap | Source and applicable scope | Status | Next confirmation |
 |---|---|---|---|

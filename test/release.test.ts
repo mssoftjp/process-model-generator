@@ -110,6 +110,7 @@ describe('release packaging', () => {
     const plugin = readZipEntries(archives.get(PLUGIN_ARCHIVE)!);
     expect([...standalone.keys()].sort()).toEqual([
       'LICENSE', 'SKILL.md', 'VERSION', 'agents/openai.yaml', 'references/purpose-and-questions.md',
+      'references/relationships.md',
     ].sort());
     for (const [path, bytes] of standalone) {
       if (path === 'LICENSE' || path === 'VERSION') continue;
